@@ -20,6 +20,7 @@
 #include <limits>
 #include <optional>
 #include <set>
+#include <random>
 #include <vector>
 #include <unordered_map>
 
@@ -55,7 +56,7 @@ const bool enableValidationLayers = false;
 const bool enableValidationLayers = true;
 #endif
 
-#define MAX_POINT_LIGHTS 16
+#define MAX_POINT_LIGHTS 1024
 
 struct SwapChainSupportDetails
 {
@@ -515,22 +516,27 @@ private:
         mDirectionalLight->ambient = glm::vec3(0.4f, 0.4f, 0.4f);
         mDirectionalLight->diffuse = glm::vec3(1.0f, 1.0f, 1.0f);
         mDirectionalLight->specular = glm::vec3(1.0f, 1.0f, 1.0f);
+        mDirectionalLight->intensity = 1.0f;
 
-        for (uint16_t pointLightIndex = 0; pointLightIndex < 16; ++pointLightIndex) {
-            mPointLights[pointLightIndex].position = glm::vec3(0.0f + pointLightIndex * 0.1f, 1.0f, 1.0f);
+        // Random x and z positions between -5 and 5, y is 0
+        static std::mt19937 rng(std::random_device{}());
+        std::uniform_real_distribution<float> dist(-5.0f, 5.0f);
+        for (uint16_t pointLightIndex = 0; pointLightIndex < MAX_POINT_LIGHTS; ++pointLightIndex) {
+            mPointLights[pointLightIndex].position.x = dist(rng);
+            mPointLights[pointLightIndex].position.y = 0.0f;
+            mPointLights[pointLightIndex].position.z = dist(rng);
             mPointLights[pointLightIndex].constant = 1.0f;
             mPointLights[pointLightIndex].linear = 0.2f;
             mPointLights[pointLightIndex].quadratic = 0.032f;
+            mPointLights[pointLightIndex].intensity = 1.0f;
+            mPointLights[pointLightIndex].radius = 2.0f;
             if (pointLightIndex % 3 == 0) {
-                mPointLights[pointLightIndex].ambient = glm::vec3(0.0f, 0.0f, 1.0f);
                 mPointLights[pointLightIndex].diffuse = glm::vec3(0.0f, 0.0f, 1.0f);
                 mPointLights[pointLightIndex].specular = glm::vec3(0.0f, 0.0f, 1.0f);
             } else if (pointLightIndex % 3 == 1) {
-                mPointLights[pointLightIndex].ambient = glm::vec3(0.0f, 1.0f, 0.0f);
                 mPointLights[pointLightIndex].diffuse = glm::vec3(0.0f, 1.0f, 0.0f);
                 mPointLights[pointLightIndex].specular = glm::vec3(0.0f, 1.0f, 0.0f);
             } else {
-                mPointLights[pointLightIndex].ambient = glm::vec3(1.0f, 0.0f, 0.0f);
                 mPointLights[pointLightIndex].diffuse = glm::vec3(1.0f, 0.0f, 0.0f);
                 mPointLights[pointLightIndex].specular = glm::vec3(1.0f, 0.0f, 0.0f);
             }
@@ -933,7 +939,7 @@ private:
 
         for (uint16_t pointLightIndex = 0; pointLightIndex < MAX_POINT_LIGHTS; ++pointLightIndex) {
             float phase = static_cast<float>(pointLightIndex) * (2.0f * glm::pi<float>() / MAX_POINT_LIGHTS);
-            mPointLights[pointLightIndex].position.x = 5.0f * glm::sin(time + phase);
+            mPointLights[pointLightIndex].position.y = 10.0f * glm::sin(time + phase);
         }
 
         memcpy(mDirectionalLightUniformBuffersMapped[currentImage], mDirectionalLight, sizeof(DirectionalLight));

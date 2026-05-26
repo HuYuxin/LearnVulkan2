@@ -4,7 +4,7 @@
 
 struct DirectionalLight {
     glm::vec3 direction;
-    float padding1;
+    float intensity;
     glm::vec3 ambient;
     float padding2;
     glm::vec3 diffuse;
@@ -16,12 +16,14 @@ struct DirectionalLight {
 struct PointLightData {
     glm::vec3 position;
     float constant;
-    glm::vec3 ambient;
-    float linear;
     glm::vec3 diffuse;
     float quadratic;
     glm::vec3 specular;
+    float linear;
+    float intensity;
+    float radius;
     float padding1;
+    float padding2;
 };
 
 

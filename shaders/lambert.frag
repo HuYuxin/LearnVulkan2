@@ -20,7 +20,7 @@ layout(set = 2, binding = 1) uniform sampler2D metallicRoughnessTexSampler;
 layout(set = 2, binding = 2) uniform sampler2D normalTexSampler;
 layout(set = 3, binding = 0) uniform DirLightUBO {
     vec3 direction;
-    float padding1;
+    float intensity;
     vec3 ambient;
     float padding2;
     vec3 diffuse;
@@ -29,17 +29,19 @@ layout(set = 3, binding = 0) uniform DirLightUBO {
     float padding4;
 } dirLight;
 
-#define MAX_POINT_LIGHTS 16
+#define MAX_POINT_LIGHTS 1024
 
 struct PointLightData {
     vec3 position;
     float constant;
-    vec3 ambient;
-    float linear;
     vec3 diffuse;
     float quadratic;
     vec3 specular;
+    float linear;
+    float intensity;
+    float radius;
     float padding1;
+    float padding2;
 };
 
 layout(set = 4, binding = 0) uniform PointLightUBO {
@@ -75,17 +77,23 @@ vec3 getDirectionalLight(vec3 viewDir)
     vec3 diffuse = dirLight.diffuse * lambertFactor * diffuseColor;
     vec3 specular = dirLight.specular * specularFactor * fresnel;
 
-    return ambient + diffuse + specular;
+    return (ambient + diffuse + specular) * dirLight.intensity;
 }
 
 vec3 CalcPointLight(int lightIndex, vec3 viewDir)
 {
+    // return vec3(0.0) if the distance to point light is greater than point light's radius
+    float distance = length(pointLights.lights[lightIndex].position - fragPositionWorldSpace);
+    if (distance > pointLights.lights[lightIndex].radius) return vec3(0.0);
+
+    // return vec3(0.0) if the lambertFactor is less than or equal to 0
     vec3 normal = texture(normalTexSampler, fragTexCoord).rgb * 2.0 - 1.0;
     vec3 worldSpaceNormal = normalize(fragTBN * normal);
     vec3 lightDir = normalize(pointLights.lights[lightIndex].position - fragPositionWorldSpace);
-    float lambertFactor = max(dot(worldSpaceNormal, lightDir), 0.0);
-    vec3 reflectDir = reflect(-lightDir, worldSpaceNormal);
+    float lambertFactor = dot(worldSpaceNormal, lightDir);
+    if (lambertFactor <= 0.0) return vec3(0.0);
 
+    vec3 reflectDir = reflect(-lightDir, worldSpaceNormal);
     vec3 baseColor = texture(baseColorTexSampler, fragTexCoord).rgb;
     float metallic = texture(metallicRoughnessTexSampler, fragTexCoord).b;
     float roughness = texture(metallicRoughnessTexSampler, fragTexCoord).g;
@@ -95,24 +103,21 @@ vec3 CalcPointLight(int lightIndex, vec3 viewDir)
     float specularFactor = pow(max(dot(viewDir, reflectDir), 0.0), shiness);
 
     // attenuation
-    float distance    = length(pointLights.lights[lightIndex].position - fragPositionWorldSpace);
     float attenuation = 1.0 / (pointLights.lights[lightIndex].constant + pointLights.lights[lightIndex].linear * distance +
 		     pointLights.lights[lightIndex].quadratic * (distance * distance));
 
-    vec3 ambient  = pointLights.lights[lightIndex].ambient  * baseColor;
     vec3 diffuse  = pointLights.lights[lightIndex].diffuse  * baseColor * lambertFactor;
     vec3 specular = pointLights.lights[lightIndex].specular * specularFactor * fresnel;
-    ambient  *= attenuation;
     diffuse  *= attenuation;
     specular *= attenuation;
-    return (ambient + diffuse + specular);
+    return (diffuse + specular) * pointLights.lights[lightIndex].intensity;
 }
 
 void main() {
-    //vec3 lightingResult = getDirectionalLight(normalize(ubo.viewDir));
-    vec3 lightingResult = vec3(0.0);
-    for (int pointLightIndex = 0; pointLightIndex < 16; pointLightIndex++) {
+    vec3 lightingResult = getDirectionalLight(normalize(ubo.viewDir));
+    for (int pointLightIndex = 0; pointLightIndex < MAX_POINT_LIGHTS; pointLightIndex++) {
         lightingResult += CalcPointLight(pointLightIndex, normalize(ubo.viewDir));
     }
+    lightingResult = min(lightingResult, vec3(1.0));
     outColor = vec4(lightingResult, 1.0);
 }
