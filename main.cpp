@@ -308,6 +308,7 @@ private:
 
         cleanupSwapChain(logicalDevice);
         cleanupShadowMap(logicalDevice);
+        cleanupDepthPrepass(logicalDevice);
 
         createSwapChain(physicalDevice, logicalDevice, surface);
         createSwapChainImageViews(logicalDevice);
@@ -315,6 +316,7 @@ private:
         createMultisampleDepthResources(physicalDevice, logicalDevice);
         createShadowMapDepthResources(physicalDevice, logicalDevice);
         updateShadowMapDescriptorSets();
+        createDepthPrepassDepthResources(physicalDevice, logicalDevice);
     }
 
     void createShadowMapDescriptorSetLayout(const VkDevice& logicalDevice) {
@@ -331,6 +333,23 @@ private:
         layoutInfo.pBindings = shadowMapBindings.data();
         if(vkCreateDescriptorSetLayout(logicalDevice, &layoutInfo, nullptr, &mShadowMapDescriptorSetLayout) != VK_SUCCESS) {
             throw std::runtime_error("failed to create shadow map descriptor set layout!");
+        }
+    }
+
+    void createDepthPrepassDescriptorSetLayout(const VkDevice& logicalDevice) {
+        VkDescriptorSetLayoutBinding depthPrepassUboLayoutBinding{};
+        depthPrepassUboLayoutBinding.binding = 0;
+        depthPrepassUboLayoutBinding.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+        depthPrepassUboLayoutBinding.descriptorCount = 1;
+        depthPrepassUboLayoutBinding.stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
+        depthPrepassUboLayoutBinding.pImmutableSamplers = nullptr;
+        std::array<VkDescriptorSetLayoutBinding, 1> depthPrepassBindings = {depthPrepassUboLayoutBinding};
+        VkDescriptorSetLayoutCreateInfo layoutInfo{};
+        layoutInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        layoutInfo.bindingCount = static_cast<uint32_t> (depthPrepassBindings.size());
+        layoutInfo.pBindings = depthPrepassBindings.data();
+        if(vkCreateDescriptorSetLayout(logicalDevice, &layoutInfo, nullptr, &mDepthPrepassDescriptorSetLayout) != VK_SUCCESS) {
+            throw std::runtime_error("failed to create depth prepass descriptor set layout!");
         }
     }
 
@@ -507,6 +526,71 @@ private:
         }
     }
 
+    void createDepthPrepassShaderObjects(const VkDevice& logicalDevice) {
+        VkPushConstantRange pushConstantRange{};
+        pushConstantRange.stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
+        pushConstantRange.offset = 0;
+        pushConstantRange.size = sizeof(glm::mat4);
+
+        VkShaderEXT depthPrepassVertexShaderObject;
+        size_t depthPrepassVertexShaderCodeSize = 0;
+        std::vector<char>  depthPrepassVertexShaderCode = readFile("shaders/depthPrepassVert.spv", depthPrepassVertexShaderCodeSize);
+        VkShaderCreateInfoEXT depthPrepassVertexShaderCreateInfo = {};
+        depthPrepassVertexShaderCreateInfo.sType = VK_STRUCTURE_TYPE_SHADER_CREATE_INFO_EXT;
+        depthPrepassVertexShaderCreateInfo.flags = VK_SHADER_CREATE_LINK_STAGE_BIT_EXT;
+        depthPrepassVertexShaderCreateInfo.stage = VK_SHADER_STAGE_VERTEX_BIT;
+        depthPrepassVertexShaderCreateInfo.nextStage = VK_SHADER_STAGE_FRAGMENT_BIT;
+        depthPrepassVertexShaderCreateInfo.codeType = VK_SHADER_CODE_TYPE_SPIRV_EXT;
+        depthPrepassVertexShaderCreateInfo.pCode = depthPrepassVertexShaderCode.data();
+        depthPrepassVertexShaderCreateInfo.codeSize = depthPrepassVertexShaderCodeSize;
+        depthPrepassVertexShaderCreateInfo.pName = "main";
+        depthPrepassVertexShaderCreateInfo.setLayoutCount = 1;
+        depthPrepassVertexShaderCreateInfo.pSetLayouts = &mDepthPrepassDescriptorSetLayout;
+        depthPrepassVertexShaderCreateInfo.pushConstantRangeCount = 1;
+        depthPrepassVertexShaderCreateInfo.pPushConstantRanges = &pushConstantRange;
+        if (vkCreateShadersEXT(logicalDevice, 1, &depthPrepassVertexShaderCreateInfo, nullptr, &depthPrepassVertexShaderObject) != VK_SUCCESS) {
+            throw std::runtime_error("failed to create depth prepass vertex shader object!");
+        }
+        VkShaderEXT depthPrepassFragmentShaderObject;
+        size_t depthPrepassFragmentShaderCodeSize = 0;
+        std::vector<char>  depthPrepassFragmentShaderCode = readFile("shaders/depthPrepassFrag.spv", depthPrepassFragmentShaderCodeSize);
+        VkShaderCreateInfoEXT depthPrepassFragmentShaderCreateInfo = {};
+        depthPrepassFragmentShaderCreateInfo.sType = VK_STRUCTURE_TYPE_SHADER_CREATE_INFO_EXT;
+        depthPrepassFragmentShaderCreateInfo.flags = VK_SHADER_CREATE_LINK_STAGE_BIT_EXT;
+        depthPrepassFragmentShaderCreateInfo.stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+        depthPrepassFragmentShaderCreateInfo.nextStage = 0;
+        depthPrepassFragmentShaderCreateInfo.codeType = VK_SHADER_CODE_TYPE_SPIRV_EXT;
+        depthPrepassFragmentShaderCreateInfo.pCode = depthPrepassFragmentShaderCode.data();
+        depthPrepassFragmentShaderCreateInfo.codeSize = depthPrepassFragmentShaderCodeSize;
+        depthPrepassFragmentShaderCreateInfo.pName = "main";
+        depthPrepassFragmentShaderCreateInfo.setLayoutCount = 1;
+        depthPrepassFragmentShaderCreateInfo.pSetLayouts = &mDepthPrepassDescriptorSetLayout;
+        depthPrepassFragmentShaderCreateInfo.pushConstantRangeCount = 1;
+        depthPrepassFragmentShaderCreateInfo.pPushConstantRanges = &pushConstantRange;
+        if(vkCreateShadersEXT(logicalDevice, 1, &depthPrepassFragmentShaderCreateInfo, nullptr, &depthPrepassFragmentShaderObject) != VK_SUCCESS) {
+            throw std::runtime_error("failed to create depth prepass fragment shader object!");
+        }
+        mDepthPrepassShaderObjects[0] = std::move(depthPrepassVertexShaderObject);
+        mDepthPrepassShaderObjects[1] = std::move(depthPrepassFragmentShaderObject);
+    }
+
+    void createDepthPrepassGraphicsPipelineLayout(const VkDevice& logicalDevice) {
+                VkPipelineLayoutCreateInfo pipelineLayoutInfo{};
+        pipelineLayoutInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+        pipelineLayoutInfo.setLayoutCount = 1;
+        pipelineLayoutInfo.pSetLayouts = &mDepthPrepassDescriptorSetLayout;
+        VkPushConstantRange pushConstantRange {};
+		pushConstantRange.stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
+		pushConstantRange.offset = 0;
+		pushConstantRange.size = sizeof(glm::mat4);
+        pipelineLayoutInfo.pushConstantRangeCount = 1;
+        pipelineLayoutInfo.pPushConstantRanges = &pushConstantRange;
+        if (vkCreatePipelineLayout(logicalDevice, &pipelineLayoutInfo, nullptr, &mDepthPrepassPipelineLayout) != VK_SUCCESS)
+        {
+            throw std::runtime_error("failed to create depth prepass pipeline layout!");
+        }
+    }
+
     void loadObjects() {
         m3DModel = new glTF3DModel(&mVulkanInstance);
     }
@@ -619,14 +703,14 @@ private:
     void createDescriptorPool(const VkDevice& logicalDevice) {
         VkDescriptorPoolSize poolSize {};
         poolSize.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-        // 1 for shadow map, 1 for directional light, 1 for point lights
-        poolSize.descriptorCount = static_cast<uint32_t>(1 + 1 + 1) * MAX_FRAMES_IN_FLIGHT;
+        // 1 for shadow map, 1 for depth prepass, 1 for directional light, 1 for point lights
+        poolSize.descriptorCount = 4 * MAX_FRAMES_IN_FLIGHT;
 
         VkDescriptorPoolCreateInfo poolInfo{};
         poolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
         poolInfo.poolSizeCount = 1;
         poolInfo.pPoolSizes = &poolSize;
-        poolInfo.maxSets = static_cast<uint32_t>(3 * MAX_FRAMES_IN_FLIGHT);
+        poolInfo.maxSets = static_cast<uint32_t>(4 * MAX_FRAMES_IN_FLIGHT);
         if(vkCreateDescriptorPool(logicalDevice, &poolInfo, nullptr, &mDescriptorPool) != VK_SUCCESS) {
             throw std::runtime_error("failed to create descriptor pool!");
         }
@@ -661,6 +745,38 @@ private:
             ShadowMapDescriptorWrites[0].pTexelBufferView = nullptr;
             vkUpdateDescriptorSets(logicalDevice, static_cast<uint32_t>(ShadowMapDescriptorWrites.size()),
                 ShadowMapDescriptorWrites.data(), 0, nullptr);
+        }
+    }
+
+    void createDepthPrepassDescriptorSets(const VkDevice& logicalDevice) {
+        std::vector<VkDescriptorSetLayout> depthPrepassLayouts(MAX_FRAMES_IN_FLIGHT, mDepthPrepassDescriptorSetLayout);
+        VkDescriptorSetAllocateInfo allocInfo{};
+        allocInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+        allocInfo.descriptorPool = mDescriptorPool;
+        allocInfo.descriptorSetCount = static_cast<uint32_t>(MAX_FRAMES_IN_FLIGHT);
+        allocInfo.pSetLayouts = depthPrepassLayouts.data();
+        mDepthPrepassDescriptorSets.resize(MAX_FRAMES_IN_FLIGHT);
+        if(vkAllocateDescriptorSets(logicalDevice, &allocInfo, mDepthPrepassDescriptorSets.data()) != VK_SUCCESS) {
+            throw std::runtime_error("failed to allocate depth prepass descriptor sets!");
+        }
+
+        for (size_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++) {
+            VkDescriptorBufferInfo bufferInfo{};
+            bufferInfo.buffer = mUniformsBuffers[i];
+            bufferInfo.offset = 0;
+            bufferInfo.range = sizeof(UniformBufferObject);
+            std::array<VkWriteDescriptorSet, 1> depthPrepassDescriptorWrites{};
+            depthPrepassDescriptorWrites[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            depthPrepassDescriptorWrites[0].dstSet = mDepthPrepassDescriptorSets[i];
+            depthPrepassDescriptorWrites[0].dstBinding = 0;
+            depthPrepassDescriptorWrites[0].dstArrayElement = 0;
+            depthPrepassDescriptorWrites[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+            depthPrepassDescriptorWrites[0].descriptorCount = 1;
+            depthPrepassDescriptorWrites[0].pBufferInfo = &bufferInfo;
+            depthPrepassDescriptorWrites[0].pImageInfo = nullptr;
+            depthPrepassDescriptorWrites[0].pTexelBufferView = nullptr;
+            vkUpdateDescriptorSets(logicalDevice, static_cast<uint32_t>(depthPrepassDescriptorWrites.size()),
+                depthPrepassDescriptorWrites.data(), 0, nullptr);
         }
     }
 
@@ -825,6 +941,15 @@ private:
         transitionImageLayoutOnetimeSubmit(mVulkanInstance, mDepthImage, depthFormat, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, 1);
     }
 
+    void createMultisampleColorResources(const VkDevice& logicalDevice) {
+        VkFormat colorFormat = mSwapChainImageFormat;
+
+        createImage(mVulkanInstance, logicalDevice, mSwapChainExtent.width, mSwapChainExtent.height, 1, mVulkanInstance.getMsaaSamples(), colorFormat,
+            VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, mColorImage, mColorImageMemory);
+        mColorImageView = createImageView(logicalDevice, mColorImage, colorFormat, VK_IMAGE_ASPECT_COLOR_BIT, 1);
+    }
+
     void createShadowMapDepthResources(VkPhysicalDevice physicalDevice, VkDevice logicalDevice) {
         VkFormat depthFormat = findDepthFormat(physicalDevice);
         mShadowMapImages.resize(mSwapChainImageViews.size());
@@ -839,14 +964,20 @@ private:
         }
     }
 
-    void createMultisampleColorResources(const VkDevice& logicalDevice) {
-        VkFormat colorFormat = mSwapChainImageFormat;
-
-        createImage(mVulkanInstance, logicalDevice, mSwapChainExtent.width, mSwapChainExtent.height, 1, mVulkanInstance.getMsaaSamples(), colorFormat,
-            VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
-        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, mColorImage, mColorImageMemory);
-        mColorImageView = createImageView(logicalDevice, mColorImage, colorFormat, VK_IMAGE_ASPECT_COLOR_BIT, 1);
+    void createDepthPrepassDepthResources(VkPhysicalDevice physicalDevice, VkDevice logicalDevice) {
+        VkFormat depthFormat = findDepthFormat(physicalDevice);
+        mDepthPrepassImages.resize(mSwapChainImageViews.size());
+        mDepthPrepassImageViews.resize(mSwapChainImageViews.size());
+        mDepthPrepassImageMemory.resize(mSwapChainImageViews.size());
+        for (size_t i = 0; i < mSwapChainImageViews.size(); ++i)
+        {
+            createImage(mVulkanInstance, logicalDevice, mSwapChainExtent.width, mSwapChainExtent.height, 1, VK_SAMPLE_COUNT_1_BIT, depthFormat,
+                VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT|VK_IMAGE_USAGE_SAMPLED_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, mDepthPrepassImages[i],mDepthPrepassImageMemory[i]);
+            mDepthPrepassImageViews[i] = createImageView(logicalDevice, mDepthPrepassImages[i], depthFormat, VK_IMAGE_ASPECT_DEPTH_BIT, 1);
+            transitionImageLayoutOnetimeSubmit(mVulkanInstance, mDepthPrepassImages[i], depthFormat, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 1);
+        }
     }
+
 
     void initVulkan()
     {
@@ -856,6 +987,7 @@ private:
         createMultisampleColorResources(mVulkanInstance.getLogicalDevice());
         createMultisampleDepthResources(mVulkanInstance.getPhysicalDevice(), mVulkanInstance.getLogicalDevice());
         createShadowMapDepthResources(mVulkanInstance.getPhysicalDevice(), mVulkanInstance.getLogicalDevice());
+        createDepthPrepassDepthResources(mVulkanInstance.getPhysicalDevice(), mVulkanInstance.getLogicalDevice());
         createCamera();
         createUniformBuffers(mVulkanInstance.getLogicalDevice());
         createShadowMapSampler(mVulkanInstance.getPhysicalDevice(), mVulkanInstance.getLogicalDevice());
@@ -864,12 +996,16 @@ private:
         loadLights();
         createShadowMapDescriptorSetLayout(mVulkanInstance.getLogicalDevice());
         createShadowMapDescriptorSets(mVulkanInstance.getLogicalDevice());
+        createDepthPrepassDescriptorSetLayout(mVulkanInstance.getLogicalDevice());
+        createDepthPrepassDescriptorSets(mVulkanInstance.getLogicalDevice());
         createDirectionalLightDescriptorSetLayout(mVulkanInstance.getLogicalDevice());
         createDirectionalLightDescriptorSets(mVulkanInstance.getLogicalDevice());
         createPointLightsDescriptorSetLayout(mVulkanInstance.getLogicalDevice());
         createPointLightsDescriptorSets(mVulkanInstance.getLogicalDevice());
         createShadowMapShaderObjects(mVulkanInstance.getLogicalDevice());
         createShadowMapGraphicsPipelineLayout(mVulkanInstance.getLogicalDevice());
+        createDepthPrepassShaderObjects(mVulkanInstance.getLogicalDevice());
+        createDepthPrepassGraphicsPipelineLayout(mVulkanInstance.getLogicalDevice());
         createCommandBuffer(mVulkanInstance.getCommandPool(), mVulkanInstance.getLogicalDevice());
         createSyncObjects(mVulkanInstance.getLogicalDevice());
     }
@@ -980,27 +1116,29 @@ private:
         std::array<VkShaderStageFlagBits, 2> shaderStageBits = {VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT};
         const Frustum cameraFrustum = mCamera->getFrustum();
 
+        // Shadowmap pass
+        transitionImageLayout(mVulkanInstance, commandBuffer, mShadowMapImages[imageIndex], depthFormat, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, 1);
+        VkRenderingInfo shadowMapRenderInfo{};
+        shadowMapRenderInfo.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+        VkRect2D renderArea{};
+        renderArea.offset = {0, 0};
+        renderArea.extent = mSwapChainExtent;
+        shadowMapRenderInfo.renderArea = renderArea;
+        shadowMapRenderInfo.layerCount = 1;
+        shadowMapRenderInfo.colorAttachmentCount = 0;
+        VkRenderingAttachmentInfo shadowMapDepthAttachmentInfo{};
+        shadowMapDepthAttachmentInfo.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+        shadowMapDepthAttachmentInfo.imageView = mShadowMapImageViews[imageIndex];
+        shadowMapDepthAttachmentInfo.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        shadowMapDepthAttachmentInfo.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        shadowMapDepthAttachmentInfo.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        VkClearValue shadowMapClearValue{};
+        shadowMapClearValue.depthStencil = {1.0f, 0};
+        shadowMapDepthAttachmentInfo.clearValue = shadowMapClearValue;
+        shadowMapRenderInfo.pDepthAttachment = &shadowMapDepthAttachmentInfo;
+        vkCmdBeginRendering(commandBuffer, &shadowMapRenderInfo);
+
         if (m3DModel->isInitialized()) {
-            transitionImageLayout(mVulkanInstance, commandBuffer, mShadowMapImages[imageIndex], depthFormat, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, 1);
-            VkRenderingInfo shadowMapRenderInfo{};
-            shadowMapRenderInfo.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
-            VkRect2D shadowMapRenderArea{};
-            shadowMapRenderArea.offset = {0, 0};
-            shadowMapRenderArea.extent = mSwapChainExtent;
-            shadowMapRenderInfo.renderArea = shadowMapRenderArea;
-            shadowMapRenderInfo.layerCount = 1;
-            shadowMapRenderInfo.colorAttachmentCount = 0;
-            VkRenderingAttachmentInfo shadowMapDepthAttachmentInfo{};
-            shadowMapDepthAttachmentInfo.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
-            shadowMapDepthAttachmentInfo.imageView = mShadowMapImageViews[imageIndex];
-            shadowMapDepthAttachmentInfo.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-            shadowMapDepthAttachmentInfo.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-            shadowMapDepthAttachmentInfo.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-            VkClearValue shadowMapClearValue{};
-            shadowMapClearValue.depthStencil = {1.0f, 0};
-            shadowMapDepthAttachmentInfo.clearValue = shadowMapClearValue;
-            shadowMapRenderInfo.pDepthAttachment = &shadowMapDepthAttachmentInfo;
-            vkCmdBeginRendering(commandBuffer, &shadowMapRenderInfo);
             vkCmdSetScissorWithCount(commandBuffer, 1, &scissor);
 	        vkCmdSetViewportWithCountEXT(commandBuffer, 1, &viewport);
 	        vkCmdSetCullMode(commandBuffer, VK_CULL_MODE_BACK_BIT);
@@ -1025,17 +1163,62 @@ private:
             vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, mShadowMapPipelineLayout, 0, 1, &mShadowMapDescriptorSets[currentFrameIndex], 0, nullptr);
             vkCmdBindShadersEXT(commandBuffer, 2, &shaderStageBits[0], &mShadowMapShaderObjects[0]);
             m3DModel->draw(commandBuffer, mShadowMapPipelineLayout, currentFrameIndex, nullptr, true);
-            vkCmdEndRendering(commandBuffer);
-            transitionImageLayout(mVulkanInstance, commandBuffer, mShadowMapImages[imageIndex], depthFormat, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 1);
         }
+        vkCmdEndRendering(commandBuffer);
+        transitionImageLayout(mVulkanInstance, commandBuffer, mShadowMapImages[imageIndex], depthFormat, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 1);
 
+        // depth prepass
+        transitionImageLayout(mVulkanInstance, commandBuffer, mDepthPrepassImages[imageIndex], depthFormat, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, 1);
+        VkRenderingInfo depthPrepassRenderInfo{};
+        depthPrepassRenderInfo.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+        depthPrepassRenderInfo.renderArea = renderArea;
+        depthPrepassRenderInfo.layerCount = 1;
+        depthPrepassRenderInfo.colorAttachmentCount = 0;
+        VkRenderingAttachmentInfo depthPrepassDepthAttachmentInfo{};
+        depthPrepassDepthAttachmentInfo.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+        depthPrepassDepthAttachmentInfo.imageView = mDepthPrepassImageViews[imageIndex];
+        depthPrepassDepthAttachmentInfo.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        depthPrepassDepthAttachmentInfo.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        depthPrepassDepthAttachmentInfo.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        VkClearValue depthPrepassClearValue{};
+        depthPrepassClearValue.depthStencil = {1.0f, 0};
+        depthPrepassDepthAttachmentInfo.clearValue = depthPrepassClearValue;
+        depthPrepassRenderInfo.pDepthAttachment = &depthPrepassDepthAttachmentInfo;
+        vkCmdBeginRendering(commandBuffer, &depthPrepassRenderInfo);
+        if (m3DModel->isInitialized()) {
+            vkCmdSetScissorWithCount(commandBuffer, 1, &scissor);
+	        vkCmdSetViewportWithCountEXT(commandBuffer, 1, &viewport);
+	        vkCmdSetCullMode(commandBuffer, VK_CULL_MODE_BACK_BIT);
+		    vkCmdSetFrontFace(commandBuffer, VK_FRONT_FACE_COUNTER_CLOCKWISE);
+		    vkCmdSetDepthTestEnable(commandBuffer, VK_TRUE);
+		    vkCmdSetDepthWriteEnable(commandBuffer, VK_TRUE);
+		    vkCmdSetDepthCompareOp(commandBuffer, VK_COMPARE_OP_LESS);
+		    vkCmdSetPrimitiveTopology(commandBuffer, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+		    vkCmdSetRasterizerDiscardEnable(commandBuffer, VK_FALSE);
+		    vkCmdSetPolygonModeEXT(commandBuffer, VK_POLYGON_MODE_FILL);
+		    vkCmdSetRasterizationSamplesEXT(commandBuffer, VK_SAMPLE_COUNT_1_BIT);
+		    vkCmdSetAlphaToCoverageEnableEXT(commandBuffer, VK_FALSE);
+		    vkCmdSetDepthBiasEnable(commandBuffer, VK_FALSE);
+		    vkCmdSetStencilTestEnable(commandBuffer, VK_FALSE);
+		    vkCmdSetPrimitiveRestartEnable(commandBuffer, VK_FALSE);
+		    vkCmdSetSampleMaskEXT(commandBuffer, VK_SAMPLE_COUNT_1_BIT, &sampleMask);
+		    vkCmdSetColorBlendEnableEXT(commandBuffer, 0, 1, &colorBlendEnables);
+		    vkCmdSetColorWriteMaskEXT(commandBuffer, 0, 1, &colorBlendComponentFlags);
+            VkVertexInputBindingDescription2EXT vertexInputBinding = m3DModel->getBindingDescription2EXT();
+		    std::array<VkVertexInputAttributeDescription2EXT, 4> vertexAttributes = m3DModel->getAttributeDescriptions2EXT();
+            vkCmdSetVertexInputEXT(commandBuffer, 1, &vertexInputBinding, 4, vertexAttributes.data());
+            vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, mDepthPrepassPipelineLayout, 0, 1, &mDepthPrepassDescriptorSets[currentFrameIndex], 0, nullptr);
+            vkCmdBindShadersEXT(commandBuffer, 2, &shaderStageBits[0], &mDepthPrepassShaderObjects[0]);
+            m3DModel->draw(commandBuffer, mDepthPrepassPipelineLayout, currentFrameIndex, &cameraFrustum, true);
+        }
+        vkCmdEndRendering(commandBuffer);
+        transitionImageLayout(mVulkanInstance, commandBuffer, mDepthPrepassImages[imageIndex], depthFormat, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 1);
+
+        // color pass
         transitionImageLayout(mVulkanInstance, commandBuffer, mSwapChainImages[imageIndex], mSwapChainImageFormat, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, 1);
         VkRenderingInfo lambertRenderInfo{};
         lambertRenderInfo.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
-        VkRect2D lambertRenderArea{};
-        lambertRenderArea.offset = {0, 0};
-        lambertRenderArea.extent = mSwapChainExtent;
-        lambertRenderInfo.renderArea = lambertRenderArea;
+        lambertRenderInfo.renderArea = renderArea;
         lambertRenderInfo.layerCount = 1;
         lambertRenderInfo.colorAttachmentCount = 1;
         VkRenderingAttachmentInfo colorAttachmentInfo{};
@@ -1304,6 +1487,16 @@ private:
         }
     }
 
+    void cleanupDepthPrepass(VkDevice logicalDevice)
+    {
+        for (size_t i = 0; i < mDepthPrepassImages.size(); ++i)
+        {
+            vkDestroyImage(logicalDevice, mDepthPrepassImages[i], nullptr);
+            vkDestroyImageView(logicalDevice, mDepthPrepassImageViews[i], nullptr);
+            vkFreeMemory(logicalDevice, mDepthPrepassImageMemory[i], nullptr);
+        }
+    }
+
     void processInput() {
         if (glfwGetKey(mWindow, GLFW_KEY_W) == GLFW_PRESS) {
             mCamera->translate(CameraMovement::FORWARD, 0.01f);
@@ -1346,6 +1539,7 @@ private:
         VkDevice logicalDevice = mVulkanInstance.getLogicalDevice();
         cleanupSwapChain(logicalDevice);
         cleanupShadowMap(logicalDevice);
+        cleanupDepthPrepass(logicalDevice);
         vkDestroySampler(logicalDevice, mShadowMapSampler, nullptr);
         if (m3DModel->isInitialized()) {
             m3DModel->clearResource();
@@ -1354,6 +1548,9 @@ private:
         delete mDirectionalLight;
         for (VkShaderEXT& shadowMapShaderObject : mShadowMapShaderObjects) {
             vkDestroyShaderEXT(logicalDevice, shadowMapShaderObject, nullptr);
+        }
+        for (VkShaderEXT& depthPrepassShaderObject : mDepthPrepassShaderObjects) {
+            vkDestroyShaderEXT(logicalDevice, depthPrepassShaderObject, nullptr);
         }
         if (!mCurrentModelPath.empty()) {
             for (VkShaderEXT& lambertShaderObject : mLambertShaderObjects) {
@@ -1377,7 +1574,10 @@ private:
         vkDestroyDescriptorSetLayout(logicalDevice, mShadowMapDescriptorSetLayout, nullptr);
         vkDestroyDescriptorSetLayout(logicalDevice, mDirectionalLightDescriptorSetLayout, nullptr);
         vkDestroyDescriptorSetLayout(logicalDevice, mPointLightDescriptorSetLayout, nullptr);
+        vkDestroyDescriptorSetLayout(logicalDevice, mDepthPrepassDescriptorSetLayout, nullptr);
         vkDestroyPipelineLayout(logicalDevice, mShadowMapPipelineLayout, nullptr);
+        vkDestroyPipelineLayout(logicalDevice, mDepthPrepassPipelineLayout, nullptr);
+
         for (int i = 0; i < MAX_FRAMES_IN_FLIGHT; ++i)
         {
             vkDestroySemaphore(logicalDevice, mImageAvailableSemaphores[i], nullptr);
@@ -1399,16 +1599,22 @@ private:
     std::vector<VkImage> mShadowMapImages;
     std::vector<VkImageView> mShadowMapImageViews;
     std::vector<VkDeviceMemory> mShadowMapImageMemory;
+    std::vector<VkImage> mDepthPrepassImages;
+    std::vector<VkImageView> mDepthPrepassImageViews;
+    std::vector<VkDeviceMemory> mDepthPrepassImageMemory;
     VkSampler mShadowMapSampler;
     VkFormat mSwapChainImageFormat;
     VkExtent2D mSwapChainExtent;
     VkDescriptorSetLayout mShadowMapDescriptorSetLayout;
+    VkDescriptorSetLayout mDepthPrepassDescriptorSetLayout;
     VkDescriptorSetLayout mDirectionalLightDescriptorSetLayout;
     VkDescriptorSetLayout mPointLightDescriptorSetLayout;
     VkPipelineLayout mShadowMapPipelineLayout;
     std::array<VkShaderEXT, 2> mShadowMapShaderObjects;
     std::array<VkShaderEXT, 2> mLambertShaderObjects;
+    std::array<VkShaderEXT, 2> mDepthPrepassShaderObjects;
     VkPipelineLayout mLambertPipelineLayout;
+    VkPipelineLayout mDepthPrepassPipelineLayout;
     std::vector<VkCommandBuffer> mCommandBuffers;
     std::vector<VkSemaphore> mImageAvailableSemaphores;
     std::vector<VkSemaphore> mRenderFinishedSemaphores;
@@ -1436,6 +1642,7 @@ private:
     std::vector<void*> mPointLightUniformBuffersMapped;
     VkDescriptorPool mDescriptorPool;
     std::vector<VkDescriptorSet> mShadowMapDescriptorSets;
+    std::vector<VkDescriptorSet> mDepthPrepassDescriptorSets;
     std::vector<VkDescriptorSet> mDirectionalLightDescriptorSets;
     std::vector<VkDescriptorSet> mPointLightDescriptorSets;
     Camera* mCamera;

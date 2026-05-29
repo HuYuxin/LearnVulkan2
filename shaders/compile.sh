@@ -6,3 +6,5 @@
 /usr/local/bin/glslc shadowMap.frag -o shadowMapFrag.spv
 /usr/local/bin/glslc lambert.vert -o lambertVert.spv
 /usr/local/bin/glslc lambert.frag -o lambertFrag.spv
+/usr/local/bin/glslc depthPrepass.vert -o depthPrepassVert.spv
+/usr/local/bin/glslc depthPrepass.frag -o depthPrepassFrag.spv
