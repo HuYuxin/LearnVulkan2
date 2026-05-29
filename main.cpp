@@ -41,8 +41,6 @@ const uint32_t WIDTH = 800;
 const uint32_t HEIGHT = 600;
 const int MAX_FRAMES_IN_FLIGHT = 2;
 
-const std::string MODEL_PATH = "models/viking_room.obj";
-
 const std::vector<const char *> validationLayers = {
     "VK_LAYER_KHRONOS_validation"};
 
@@ -56,7 +54,9 @@ const bool enableValidationLayers = false;
 const bool enableValidationLayers = true;
 #endif
 
-#define MAX_POINT_LIGHTS 1024
+const uint16_t MAX_POINT_LIGHTS = 1024;
+const uint16_t POINT_LIGHT_COUNT = 1024;
+static_assert(POINT_LIGHT_COUNT <= MAX_POINT_LIGHTS, "POINT_LIGHT_COUNT exceeds MAX_POINT_LIGHTS");
 
 struct SwapChainSupportDetails
 {
@@ -494,10 +494,11 @@ private:
         lambertSetLayouts.push_back(mPointLightDescriptorSetLayout);
         pipelineLayoutInfo.setLayoutCount = lambertSetLayouts.size();
         pipelineLayoutInfo.pSetLayouts = lambertSetLayouts.data();
-        VkPushConstantRange pushConstantRange {};
-		pushConstantRange.stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
-		pushConstantRange.offset = 0;
-		pushConstantRange.size = sizeof(glm::mat4);
+        VkPushConstantRange pushConstantRange{};
+        pushConstantRange.stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
+        pushConstantRange.offset = 0;
+        pushConstantRange.size = sizeof(glm::mat4);
+
         pipelineLayoutInfo.pushConstantRangeCount = 1;
         pipelineLayoutInfo.pPushConstantRanges = &pushConstantRange;
         if (vkCreatePipelineLayout(logicalDevice, &pipelineLayoutInfo, nullptr, &mLambertPipelineLayout) != VK_SUCCESS)
@@ -521,7 +522,7 @@ private:
         // Random x and z positions between -5 and 5, y is 0
         static std::mt19937 rng(std::random_device{}());
         std::uniform_real_distribution<float> dist(-5.0f, 5.0f);
-        for (uint16_t pointLightIndex = 0; pointLightIndex < MAX_POINT_LIGHTS; ++pointLightIndex) {
+        for (uint16_t pointLightIndex = 0; pointLightIndex < POINT_LIGHT_COUNT; ++pointLightIndex) {
             mPointLights[pointLightIndex].position.x = dist(rng);
             mPointLights[pointLightIndex].position.y = 0.0f;
             mPointLights[pointLightIndex].position.z = dist(rng);
@@ -553,6 +554,7 @@ private:
         glm::mat4 proj;
         glm::mat4 lightSpaceMatrix;
         glm::vec3 viewDir;
+        int32_t pointLightCount;
     };
 
     struct ShadowMapUniformBufferObject {
@@ -920,6 +922,7 @@ private:
         ubo.proj = glm::perspective(mCamera->getFovY(), mCamera->getAspect(), mCamera->getNear(), mCamera->getFar());
         ubo.proj[1][1] *= -1;
         ubo.viewDir = mCamera->getCameraViewDirection();
+        ubo.pointLightCount = POINT_LIGHT_COUNT;
 
         float nearPlane = 0.1f;
         float farPlane = 25.0f;
@@ -937,13 +940,13 @@ private:
         shadowMapUBO.lightSpaceMatrix = lightSpaceMatrix;
         memcpy(mShadowMapUniformBuffersMapped[currentImage], &shadowMapUBO, sizeof(shadowMapUBO));
 
-        for (uint16_t pointLightIndex = 0; pointLightIndex < MAX_POINT_LIGHTS; ++pointLightIndex) {
-            float phase = static_cast<float>(pointLightIndex) * (2.0f * glm::pi<float>() / MAX_POINT_LIGHTS);
+        for (uint16_t pointLightIndex = 0; pointLightIndex < POINT_LIGHT_COUNT; ++pointLightIndex) {
+            float phase = static_cast<float>(pointLightIndex) * (2.0f * glm::pi<float>() / POINT_LIGHT_COUNT);
             mPointLights[pointLightIndex].position.y = 10.0f * glm::sin(time + phase);
         }
 
         memcpy(mDirectionalLightUniformBuffersMapped[currentImage], mDirectionalLight, sizeof(DirectionalLight));
-        memcpy(mPointLightUniformBuffersMapped[currentImage], mPointLights, sizeof(PointLightData) * MAX_POINT_LIGHTS);
+        memcpy(mPointLightUniformBuffersMapped[currentImage], mPointLights, sizeof(PointLightData) * POINT_LIGHT_COUNT);
     }
 
     void recordCommandBuffer(VkPhysicalDevice physicalDevice, VkCommandBuffer commandBuffer, uint32_t imageIndex, uint32_t currentFrameIndex)
@@ -1447,7 +1450,7 @@ private:
     std::string mSelectedModelPath;
     std::string mCurrentModelPath;
     DirectionalLight* mDirectionalLight;
-    PointLightData mPointLights[MAX_POINT_LIGHTS];
+    PointLightData mPointLights[POINT_LIGHT_COUNT];
 
     // FPS tracking
     std::chrono::steady_clock::time_point mLastFrameTime = std::chrono::steady_clock::now();

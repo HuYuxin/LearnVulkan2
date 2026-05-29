@@ -13,6 +13,7 @@ layout(set = 0, binding = 0) uniform UniformBufferObject {
     mat4 proj;
     mat4 lightSpaceMatrix;
     vec3 viewDir;
+    int pointLightCount;
 } ubo;
 layout(set = 1, binding = 0) uniform sampler2D shadowMap;
 layout(set = 2, binding = 0) uniform sampler2D baseColorTexSampler;
@@ -115,7 +116,7 @@ vec3 CalcPointLight(int lightIndex, vec3 viewDir)
 
 void main() {
     vec3 lightingResult = getDirectionalLight(normalize(ubo.viewDir));
-    for (int pointLightIndex = 0; pointLightIndex < MAX_POINT_LIGHTS; pointLightIndex++) {
+    for (int pointLightIndex = 0; pointLightIndex < ubo.pointLightCount; pointLightIndex++) {
         lightingResult += CalcPointLight(pointLightIndex, normalize(ubo.viewDir));
     }
     lightingResult = min(lightingResult, vec3(1.0));
