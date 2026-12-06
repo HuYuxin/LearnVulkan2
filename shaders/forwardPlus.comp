@@ -1,0 +1,184 @@
+#version 450
+
+const int TILE_SIZE = 16;
+const int MAX_LIGHTS_PER_TILE = 256; // Not an accurate assumption. If light count is more than 256, then the additional light will be dropped
+
+struct Plane
+{
+    vec3 normal;
+    float distanceToOrigin;
+};
+
+struct Frustum
+{
+    Plane planes[4];   // left, right, top, bottom frustum planes.
+};
+
+layout(local_size_x = TILE_SIZE, local_size_y = TILE_SIZE) in;
+layout(set = 0, binding = 0) uniform sampler2D depthPrepassTexture;
+layout(set = 0, binding = 1) uniform UniformBufferObject {
+    mat4 view;
+    mat4 proj;
+    mat4 projview;
+    mat4 inverse_proj;
+} CameraUniform;
+
+struct PointLight {
+    vec3 position;
+    float constant;
+    vec3 diffuse;
+    float quadratic;
+    vec3 specular;
+    float linear;
+    float intensity;
+    float radius;
+    float padding1;
+    float padding2;
+};
+
+#define MAX_POINT_LIGHTS 1024
+layout(std430, set = 0, binding = 2) readonly buffer PointLightBuffer {
+    PointLight lights[MAX_POINT_LIGHTS];
+} lightData;
+
+layout(std430, set = 1, binding = 0) writeonly buffer TileLightList {
+    uint tileLightCountAndIndex[];
+} tileLights;
+
+layout(push_constant) uniform PushConstantObject
+{
+	ivec2 viewport_size;
+} push_constants;
+
+shared uint sharedCount;
+shared uint sharedIndices[MAX_LIGHTS_PER_TILE];
+
+shared uint tileMinDepth;
+shared uint tileMaxDepth;
+shared Frustum tileFrustum;
+
+Plane ComputePlane( vec3 p0, vec3 p1, vec3 p2 )
+{
+    Plane plane;
+
+    vec3 v0 = p1 - p0;
+    vec3 v2 = p2 - p0;
+
+    plane.normal = normalize( cross( v0, v2 ) );
+
+    // Compute the distance to the origin using p0.
+    plane.distanceToOrigin = dot( plane.normal, p0 );
+
+    return plane;
+}
+
+Frustum calculateFrustumSidePlanes(uvec2 tileIndex)
+{
+    vec3 eyePos = vec3(0.0, 0.0, 0.0);
+    vec2 screenSpace[4];
+    screenSpace[0] = tileIndex * TILE_SIZE;
+    screenSpace[1] = vec2((tileIndex.x + 1) * TILE_SIZE, tileIndex.y * TILE_SIZE);
+    screenSpace[2] = vec2(tileIndex.x * TILE_SIZE, (tileIndex.y + 1) * TILE_SIZE);
+    screenSpace[3] = vec2((tileIndex.x + 1) * TILE_SIZE, (tileIndex.y + 1) * TILE_SIZE);
+    vec4 ndcSpace[4];
+    ndcSpace[0] = vec4(screenSpace[0] / push_constants.viewport_size * 2.0 - 1.0, 1.0, 1.0);
+    ndcSpace[1] = vec4(screenSpace[1] / push_constants.viewport_size * 2.0 - 1.0, 1.0, 1.0);
+    ndcSpace[2] = vec4(screenSpace[2] / push_constants.viewport_size * 2.0 - 1.0, 1.0, 1.0);
+    ndcSpace[3] = vec4(screenSpace[3] / push_constants.viewport_size * 2.0 - 1.0, 1.0, 1.0);
+    vec3 viewSpace[4];
+    vec4 viewSpaceHomo = CameraUniform.inverse_proj * ndcSpace[0];
+    viewSpace[0] = vec3(viewSpaceHomo.xyz / viewSpaceHomo.z);
+    viewSpaceHomo = CameraUniform.inverse_proj * ndcSpace[1];
+    viewSpace[1] = vec3(viewSpaceHomo.xyz / viewSpaceHomo.z);
+    viewSpaceHomo = CameraUniform.inverse_proj * ndcSpace[2];
+    viewSpace[2] = vec3(viewSpaceHomo.xyz / viewSpaceHomo.z);
+    viewSpaceHomo = CameraUniform.inverse_proj * ndcSpace[3];
+    viewSpace[3] = vec3(viewSpaceHomo.xyz / viewSpaceHomo.z);
+    Frustum frustum;
+    frustum.planes[0] = ComputePlane(eyePos, viewSpace[0], viewSpace[2]);
+    frustum.planes[1] = ComputePlane(eyePos, viewSpace[3], viewSpace[1]);
+    frustum.planes[2] = ComputePlane(eyePos, viewSpace[1], viewSpace[0]);
+    frustum.planes[3] = ComputePlane(eyePos, viewSpace[2], viewSpace[3]);
+    return frustum;
+}
+
+bool pointLightBehindPlane( vec3 sphereCenter, float sphereRadius, Plane plane )
+{
+    return dot( plane.normal, sphereCenter ) - plane.distanceToOrigin < -sphereRadius;
+}
+
+bool lightIntersectsTile(PointLight pointLight, Frustum frustum, float frustumMinDepth, float frustumMaxDepth) {
+    vec4 pointLightCenterViewSpace = CameraUniform.view * vec4(pointLight.position, 1.0);
+    pointLightCenterViewSpace = pointLightCenterViewSpace / pointLightCenterViewSpace.w;
+    if (pointLightCenterViewSpace.z + pointLight.radius < frustumMinDepth || pointLightCenterViewSpace.z - pointLight.radius > frustumMaxDepth) {
+        return false;
+    }
+    for (uint i = 0; i < 4; ++i) {
+        if (pointLightBehindPlane(pointLightCenterViewSpace.xyz, pointLight.radius, frustum.planes[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void main()
+{
+    if (gl_LocalInvocationIndex == 0)
+    {
+        tileMinDepth = 0xFFFFFFFF;
+        tileMaxDepth = 0;
+    }
+    barrier();
+
+    // Calculate the tile minDepth and maxDepth
+    ivec2 locationInTile = ivec2(gl_LocalInvocationIndex % TILE_SIZE, gl_LocalInvocationIndex / TILE_SIZE);
+    ivec2 globalTileIndex = ivec2(gl_WorkGroupID.xy);
+    ivec2 texelCoordinate = globalTileIndex * TILE_SIZE + locationInTile;
+    if (all(lessThan(texelCoordinate, push_constants.viewport_size))) {
+        float depth = texelFetch(depthPrepassTexture, texelCoordinate, 0).r;
+        uint depthUint = floatBitsToUint(depth);
+        atomicMin(tileMinDepth, depthUint);
+        atomicMax(tileMaxDepth, depthUint);
+    }
+    barrier();
+    float frustumMinDepth = uintBitsToFloat(tileMinDepth);
+    float frustumMaxDepth = uintBitsToFloat(tileMaxDepth);
+
+    // Use first thread to calculate the frustum 4 side plans
+    if (gl_LocalInvocationIndex == 0)
+    {
+        tileFrustum = calculateFrustumSidePlanes(gl_WorkGroupID.xy);
+    }
+    barrier();
+
+    // Use first thread to reset gl_LocalInvocationIndex
+    if (gl_LocalInvocationIndex == 0)
+    {
+        sharedCount = 0;
+    }
+    barrier();
+
+    // Find all point lights that are intersecting with the frustum
+    for (uint i = gl_LocalInvocationIndex; i < MAX_POINT_LIGHTS; i += TILE_SIZE * TILE_SIZE)
+    {
+        if (lightIntersectsTile(lightData.lights[i], tileFrustum, frustumMinDepth, frustumMaxDepth)) {
+            uint slot = atomicAdd(sharedCount, 1);
+            if (slot < MAX_LIGHTS_PER_TILE) {
+                sharedIndices[slot] = i;
+            }
+        }
+    }
+    barrier();
+
+    // Write the light indice that intersect with the frustum to the global tile light buffer
+    uint tileIndex = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    uint base = tileIndex * (MAX_LIGHTS_PER_TILE + 1);
+    uint count = min(sharedCount, MAX_LIGHTS_PER_TILE);
+    if (gl_LocalInvocationIndex == 0) {
+        tileLights.tileLightCountAndIndex[base] = count;
+    }
+    for (uint i = gl_LocalInvocationIndex; i < count; i += TILE_SIZE * TILE_SIZE)
+    {
+        tileLights.tileLightCountAndIndex[base + 1 + i]  = sharedIndices[i];
+    }
+}

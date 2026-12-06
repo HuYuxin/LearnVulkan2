@@ -48,12 +48,12 @@ static std::vector<char> readFile(const std::string &filename)
 
 struct QueueFamilyIndices
 {
-    std::optional<uint32_t> graphicsFamily;
+    std::optional<uint32_t> graphicsComputeFamily;
     std::optional<uint32_t> presentFamily;
 
     bool isComplete()
     {
-        return graphicsFamily.has_value() && presentFamily.has_value();
+        return graphicsComputeFamily.has_value() && presentFamily.has_value();
     }
 };
 
@@ -96,7 +96,7 @@ private:
     GLFWwindow* mWindow;
     VkPhysicalDevice mPhysicalDevice = VK_NULL_HANDLE;
     VkDevice mDevice;
-    VkQueue mGraphicsQueue;
+    VkQueue mGraphicsAndComputeQueue;
     VkQueue mPresentQueue;
     VkSurfaceKHR mSurface;
     VkCommandPool mCommandPool;

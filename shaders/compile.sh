@@ -8,3 +8,4 @@
 /usr/local/bin/glslc lambert.frag -o lambertFrag.spv
 /usr/local/bin/glslc depthPrepass.vert -o depthPrepassVert.spv
 /usr/local/bin/glslc depthPrepass.frag -o depthPrepassFrag.spv
+/usr/local/bin/glslc forwardPlus.comp -o forwardPlusComp.spv

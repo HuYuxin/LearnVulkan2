@@ -26,5 +26,9 @@ struct PointLightData {
     float padding2;
 };
 
+struct PointLight {
+    glm::vec3 position;
+    float radius;
+};
 
 #endif

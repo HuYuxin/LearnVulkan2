@@ -56,6 +56,10 @@ const bool enableValidationLayers = true;
 
 const uint16_t MAX_POINT_LIGHTS = 1024;
 const uint16_t POINT_LIGHT_COUNT = 1024;
+const uint32_t TOTAL_POINT_LIGHTS = 1024;
+const uint16_t MAX_LIGHTS_PER_TILE = 256;
+const uint8_t TILE_SIZE = 16;
+
 static_assert(POINT_LIGHT_COUNT <= MAX_POINT_LIGHTS, "POINT_LIGHT_COUNT exceeds MAX_POINT_LIGHTS");
 
 struct SwapChainSupportDetails
@@ -252,8 +256,8 @@ private:
         createInfo.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
 
         QueueFamilyIndices indices = mVulkanInstance.findQueueFamilies(physicalDevice);
-        uint32_t queueFamilyIndices[] = {indices.graphicsFamily.value(), indices.presentFamily.value()};
-        if (indices.graphicsFamily != indices.presentFamily)
+        uint32_t queueFamilyIndices[] = {indices.graphicsComputeFamily.value(), indices.presentFamily.value()};
+        if (indices.graphicsComputeFamily != indices.presentFamily)
         {
             createInfo.imageSharingMode = VK_SHARING_MODE_CONCURRENT;
             createInfo.queueFamilyIndexCount = 2;
@@ -309,6 +313,7 @@ private:
         cleanupSwapChain(logicalDevice);
         cleanupShadowMap(logicalDevice);
         cleanupDepthPrepass(logicalDevice);
+        cleanupTileLightBuffers(logicalDevice);
 
         createSwapChain(physicalDevice, logicalDevice, surface);
         createSwapChainImageViews(logicalDevice);
@@ -317,6 +322,8 @@ private:
         createShadowMapDepthResources(physicalDevice, logicalDevice);
         updateShadowMapDescriptorSets();
         createDepthPrepassDepthResources(physicalDevice, logicalDevice);
+        createTileLightBuffers(logicalDevice);
+        updateLightCullingDescriptorSets(logicalDevice);
     }
 
     void createShadowMapDescriptorSetLayout(const VkDevice& logicalDevice) {
@@ -350,6 +357,45 @@ private:
         layoutInfo.pBindings = depthPrepassBindings.data();
         if(vkCreateDescriptorSetLayout(logicalDevice, &layoutInfo, nullptr, &mDepthPrepassDescriptorSetLayout) != VK_SUCCESS) {
             throw std::runtime_error("failed to create depth prepass descriptor set layout!");
+        }
+    }
+
+    void createForwardPlusLightCullDescriptorSetLayout(const VkDevice& logicalDevice) {
+        std::array<VkDescriptorSetLayoutBinding, 3> lightCullingReadDescriptorSetLayoutBinding{};
+        lightCullingReadDescriptorSetLayoutBinding[0].binding = 0;
+        lightCullingReadDescriptorSetLayoutBinding[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        lightCullingReadDescriptorSetLayoutBinding[0].descriptorCount = 1;
+        lightCullingReadDescriptorSetLayoutBinding[0].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        lightCullingReadDescriptorSetLayoutBinding[0].pImmutableSamplers = nullptr;
+        lightCullingReadDescriptorSetLayoutBinding[1].binding = 1;
+        lightCullingReadDescriptorSetLayoutBinding[1].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+        lightCullingReadDescriptorSetLayoutBinding[1].descriptorCount = 1;
+        lightCullingReadDescriptorSetLayoutBinding[1].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        lightCullingReadDescriptorSetLayoutBinding[1].pImmutableSamplers = nullptr;
+        lightCullingReadDescriptorSetLayoutBinding[2].binding = 2;
+        lightCullingReadDescriptorSetLayoutBinding[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        lightCullingReadDescriptorSetLayoutBinding[2].descriptorCount = 1;
+        lightCullingReadDescriptorSetLayoutBinding[2].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        lightCullingReadDescriptorSetLayoutBinding[2].pImmutableSamplers = nullptr;
+        VkDescriptorSetLayoutCreateInfo layoutInfo{};
+        layoutInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        layoutInfo.bindingCount = static_cast<uint32_t> (lightCullingReadDescriptorSetLayoutBinding.size());
+        layoutInfo.pBindings = lightCullingReadDescriptorSetLayoutBinding.data();
+        if(vkCreateDescriptorSetLayout(logicalDevice, &layoutInfo, nullptr, &mLightCullingReadDescriptorSetLayout) != VK_SUCCESS) {
+            throw std::runtime_error("failed to create light culling descriptor set layout!");
+        }
+        std::array<VkDescriptorSetLayoutBinding, 1> lightCullingWriteDescriptorSetLayoutBinding{};
+        lightCullingWriteDescriptorSetLayoutBinding[0].binding = 0;
+        lightCullingWriteDescriptorSetLayoutBinding[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        lightCullingWriteDescriptorSetLayoutBinding[0].descriptorCount = 1;
+        lightCullingWriteDescriptorSetLayoutBinding[0].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        lightCullingWriteDescriptorSetLayoutBinding[0].pImmutableSamplers = nullptr;
+        VkDescriptorSetLayoutCreateInfo writeLayoutInfo{};
+        writeLayoutInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        writeLayoutInfo.bindingCount = static_cast<uint32_t> (lightCullingWriteDescriptorSetLayoutBinding.size());
+        writeLayoutInfo.pBindings = lightCullingWriteDescriptorSetLayoutBinding.data();
+        if(vkCreateDescriptorSetLayout(logicalDevice, &writeLayoutInfo, nullptr, &mLightCullingWriteDescriptorSetLayout) != VK_SUCCESS) {
+            throw std::runtime_error("failed to create light culling write descriptor set layout!");
         }
     }
 
@@ -591,6 +637,37 @@ private:
         }
     }
 
+    void createLightCullingShaderObjects(const VkDevice& logicalDevice) {
+        size_t lightCullingShaderCodeSize = 0;
+        std::vector<char>  lightCullingShaderCode = readFile("shaders/forwardPlusComp.spv", lightCullingShaderCodeSize);
+        VkShaderCreateInfoEXT lightCullingShaderCreateInfo = {};
+        lightCullingShaderCreateInfo.sType = VK_STRUCTURE_TYPE_SHADER_CREATE_INFO_EXT;
+        lightCullingShaderCreateInfo.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        lightCullingShaderCreateInfo.nextStage = 0;
+        lightCullingShaderCreateInfo.codeType = VK_SHADER_CODE_TYPE_SPIRV_EXT;
+        lightCullingShaderCreateInfo.pCode = lightCullingShaderCode.data();
+        lightCullingShaderCreateInfo.codeSize = lightCullingShaderCodeSize;
+        lightCullingShaderCreateInfo.pName = "main";
+        std::array<VkDescriptorSetLayout, 2> lightCullingSetLayouts = {mLightCullingReadDescriptorSetLayout, mLightCullingWriteDescriptorSetLayout};
+        lightCullingShaderCreateInfo.setLayoutCount = lightCullingSetLayouts.size();
+        lightCullingShaderCreateInfo.pSetLayouts = lightCullingSetLayouts.data();
+        if (vkCreateShadersEXT(logicalDevice, 1, &lightCullingShaderCreateInfo, nullptr, &mLightCullingShaderObject) != VK_SUCCESS) {
+            throw std::runtime_error("failed to create light culling compute shader object!");
+        }     
+    }
+
+    void createLightCullingComputePipelineLayout(const VkDevice& logicalDevice) {
+        VkPipelineLayoutCreateInfo pipelineLayoutInfo{};
+        pipelineLayoutInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+        std::array<VkDescriptorSetLayout, 2> lightCullingSetLayouts = {mLightCullingReadDescriptorSetLayout, mLightCullingWriteDescriptorSetLayout};
+        pipelineLayoutInfo.setLayoutCount = lightCullingSetLayouts.size();
+        pipelineLayoutInfo.pSetLayouts = lightCullingSetLayouts.data();
+        if (vkCreatePipelineLayout(logicalDevice, &pipelineLayoutInfo, nullptr, &mLightCullingPipelineLayout) != VK_SUCCESS)
+        {
+            throw std::runtime_error("failed to create light culling pipeline layout!");
+        }
+    }
+
     void loadObjects() {
         m3DModel = new glTF3DModel(&mVulkanInstance);
     }
@@ -632,6 +709,34 @@ private:
         m3DModel->updateShadowMapDescriptorSets(MAX_FRAMES_IN_FLIGHT, mShadowMapImageViews, mShadowMapSampler);
     }
 
+    void updateLightCullingDescriptorSets(VkDevice logicalDevice) {
+        for (int i = 0; i < MAX_FRAMES_IN_FLIGHT; ++i) {
+            VkDescriptorImageInfo imageInfo{};
+            imageInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            imageInfo.imageView = mDepthPrepassImageViews[i];
+            imageInfo.sampler = mDepthPrepassMapSampler;
+            VkDescriptorBufferInfo tileBufferInfo{};
+            tileBufferInfo.buffer = mLightCullingTileLightStorageBuffers[i];
+            tileBufferInfo.offset = 0;
+            tileBufferInfo.range = VK_WHOLE_SIZE;
+
+            std::array<VkWriteDescriptorSet, 2>  descriptorWrites{};
+            descriptorWrites[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            descriptorWrites[0].dstSet = mLightCullingReadDescriptorSets[i];
+            descriptorWrites[0].dstBinding = 0;
+            descriptorWrites[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            descriptorWrites[0].descriptorCount = 1;
+            descriptorWrites[0].pImageInfo = &imageInfo;
+            descriptorWrites[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            descriptorWrites[1].dstSet = mLightCullingWriteDescriptorSets[i];
+            descriptorWrites[1].dstBinding = 0;
+            descriptorWrites[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            descriptorWrites[1].descriptorCount = 1;
+            descriptorWrites[1].pBufferInfo = &tileBufferInfo;
+            vkUpdateDescriptorSets(logicalDevice, descriptorWrites.size(), descriptorWrites.data(), 0, nullptr);
+        }
+    }
+
     struct UniformBufferObject {
         glm::mat4 model;
         glm::mat4 view;
@@ -639,6 +744,13 @@ private:
         glm::mat4 lightSpaceMatrix;
         glm::vec3 viewDir;
         int32_t pointLightCount;
+    };
+
+    struct LightCullingUniformBufferObject {
+        glm::mat4 view;
+        glm::mat4 proj;
+        glm::mat4 projview;
+        glm::mat4 inverseProj;
     };
 
     struct ShadowMapUniformBufferObject {
@@ -651,7 +763,6 @@ private:
         mUniformsBuffers.resize(MAX_FRAMES_IN_FLIGHT);
         mUniformBuffersMemory.resize(MAX_FRAMES_IN_FLIGHT);
         mUniformBuffersMapped.resize(MAX_FRAMES_IN_FLIGHT);
-
         for (size_t i = 0; i < MAX_FRAMES_IN_FLIGHT; ++i) {
             mVulkanInstance.createBuffer(bufferSize, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, mUniformsBuffers[i],
@@ -664,7 +775,6 @@ private:
         mShadowMapUniformBuffers.resize(MAX_FRAMES_IN_FLIGHT);
         mShadowMapUniformBuffersMemory.resize(MAX_FRAMES_IN_FLIGHT);
         mShadowMapUniformBuffersMapped.resize(MAX_FRAMES_IN_FLIGHT);
-
         for (size_t i = 0; i < MAX_FRAMES_IN_FLIGHT; ++i) {
             mVulkanInstance.createBuffer(bufferSize, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, mShadowMapUniformBuffers[i],
@@ -677,7 +787,6 @@ private:
         mDirectionalLightUniformBuffers.resize(MAX_FRAMES_IN_FLIGHT);
         mDirectionalLightUniformBuffersMemory.resize(MAX_FRAMES_IN_FLIGHT);
         mDirectionalLightUniformBuffersMapped.resize(MAX_FRAMES_IN_FLIGHT);
-
         for (size_t i = 0; i < MAX_FRAMES_IN_FLIGHT; ++i) {
             mVulkanInstance.createBuffer(bufferSize, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, mDirectionalLightUniformBuffers[i],
@@ -690,7 +799,6 @@ private:
         mPointLightUniformBuffers.resize(MAX_FRAMES_IN_FLIGHT);
         mPointLightUniformBuffersMemory.resize(MAX_FRAMES_IN_FLIGHT);
         mPointLightUniformBuffersMapped.resize(MAX_FRAMES_IN_FLIGHT);
-
         for (size_t i = 0; i < MAX_FRAMES_IN_FLIGHT; ++i) {
             mVulkanInstance.createBuffer(bufferSize, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, mPointLightUniformBuffers[i],
@@ -698,19 +806,66 @@ private:
 
             vkMapMemory(logicalDevice, mPointLightUniformBuffersMemory[i], 0, bufferSize, 0, &mPointLightUniformBuffersMapped[i]);
         }
+
+        bufferSize = sizeof(LightCullingUniformBufferObject);
+        mLightCullingUniformBuffers.resize(MAX_FRAMES_IN_FLIGHT);
+        mLightCullingUniformBuffersMemory.resize(MAX_FRAMES_IN_FLIGHT);
+        mLightCullingUniformBuffersMapped.resize(MAX_FRAMES_IN_FLIGHT);
+        for (size_t i = 0; i < MAX_FRAMES_IN_FLIGHT; ++i) {
+            mVulkanInstance.createBuffer(bufferSize, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, mLightCullingUniformBuffers[i],
+            mLightCullingUniformBuffersMemory[i]);
+
+            vkMapMemory(logicalDevice, mLightCullingUniformBuffersMemory[i], 0, bufferSize, 0, &mLightCullingUniformBuffersMapped[i]);
+        }
+
+        bufferSize = sizeof(PointLightData) * MAX_POINT_LIGHTS;
+        mLightCullingPointLightStorageBuffers.resize(MAX_FRAMES_IN_FLIGHT);
+        mLightCullingPointLightStorageBuffersMemory.resize(MAX_FRAMES_IN_FLIGHT);
+        mLightCullingPointLightStorageBuffersMapped.resize(MAX_FRAMES_IN_FLIGHT);
+        for (size_t i = 0; i < MAX_FRAMES_IN_FLIGHT; ++i) {
+            mVulkanInstance.createBuffer(bufferSize, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, mLightCullingPointLightStorageBuffers[i],
+            mLightCullingPointLightStorageBuffersMemory[i]);
+            vkMapMemory(logicalDevice, mLightCullingPointLightStorageBuffersMemory[i], 0, bufferSize, 0, &mLightCullingPointLightStorageBuffersMapped[i]);
+        }
+        
+        createTileLightBuffers(logicalDevice);
+    }
+
+    void createTileLightBuffers(const VkDevice& logicalDevice) {
+        mTileSizeX = (mSwapChainExtent.width + TILE_SIZE - 1) / TILE_SIZE;
+        mTileSizeY = (mSwapChainExtent.height + TILE_SIZE - 1) / TILE_SIZE;
+        mNumTiles = mTileSizeX * mTileSizeY;
+        mTileLightArraySize = mNumTiles * (MAX_LIGHTS_PER_TILE + 1);
+        VkDeviceSize bufferSize = sizeof(uint32_t) * mTileLightArraySize;
+        mLightCullingTileLightStorageBuffers.resize(MAX_FRAMES_IN_FLIGHT);
+        mLightCullingTileLightStorageBuffersMemory.resize(MAX_FRAMES_IN_FLIGHT);
+        for (size_t i = 0; i < MAX_FRAMES_IN_FLIGHT; ++i) {
+            mVulkanInstance.createBuffer(bufferSize, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, mLightCullingTileLightStorageBuffers[i],
+            mLightCullingTileLightStorageBuffersMemory[i]);
+        }
     }
 
     void createDescriptorPool(const VkDevice& logicalDevice) {
-        VkDescriptorPoolSize poolSize {};
-        poolSize.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-        // 1 for shadow map, 1 for depth prepass, 1 for directional light, 1 for point lights
-        poolSize.descriptorCount = 4 * MAX_FRAMES_IN_FLIGHT;
+        std::array<VkDescriptorPoolSize, 3> poolSizes;
+        // 1 for shadow map, 1 for depth prepass, 1 for light culling compute pass, 1 for directional light, 1 for point lights
+        poolSizes[0].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+        poolSizes[0].descriptorCount = 5 * MAX_FRAMES_IN_FLIGHT;
+        // 1 for light culling compute pass
+        poolSizes[1].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        poolSizes[1].descriptorCount = 1 * MAX_FRAMES_IN_FLIGHT;
+        // 2 for light culling compute pass
+        poolSizes[2].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        poolSizes[2].descriptorCount = 2 * MAX_FRAMES_IN_FLIGHT;
 
         VkDescriptorPoolCreateInfo poolInfo{};
         poolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-        poolInfo.poolSizeCount = 1;
-        poolInfo.pPoolSizes = &poolSize;
-        poolInfo.maxSets = static_cast<uint32_t>(4 * MAX_FRAMES_IN_FLIGHT);
+        poolInfo.poolSizeCount = 3;
+        poolInfo.pPoolSizes = poolSizes.data();
+        // 1 for shadow map, 1 for depth prepass, 2 for light culling compute pass, 4 for final lighting pass
+        poolInfo.maxSets = static_cast<uint32_t>(8 * MAX_FRAMES_IN_FLIGHT);
         if(vkCreateDescriptorPool(logicalDevice, &poolInfo, nullptr, &mDescriptorPool) != VK_SUCCESS) {
             throw std::runtime_error("failed to create descriptor pool!");
         }
@@ -845,6 +1000,79 @@ private:
         }
     }
 
+    void createForwardPlusLightCullDescriptorSets(const VkDevice& logicalDevice) {
+        std::vector<VkDescriptorSetLayout> lightCullingReadLayouts(MAX_FRAMES_IN_FLIGHT, mLightCullingReadDescriptorSetLayout);
+        VkDescriptorSetAllocateInfo allocInfo{};
+        allocInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+        allocInfo.descriptorPool = mDescriptorPool;
+        allocInfo.descriptorSetCount = static_cast<uint32_t>(MAX_FRAMES_IN_FLIGHT);
+        allocInfo.pSetLayouts = lightCullingReadLayouts.data();
+        mLightCullingReadDescriptorSets.resize(MAX_FRAMES_IN_FLIGHT);
+        if(vkAllocateDescriptorSets(logicalDevice, &allocInfo, mLightCullingReadDescriptorSets.data()) != VK_SUCCESS) {
+            throw std::runtime_error("failed to allocate light culling descriptor sets!");
+        }
+        std::vector<VkDescriptorSetLayout> lightCullingWriteLayouts(MAX_FRAMES_IN_FLIGHT, mLightCullingWriteDescriptorSetLayout);
+        allocInfo.descriptorSetCount = static_cast<uint32_t>(MAX_FRAMES_IN_FLIGHT);
+        allocInfo.pSetLayouts = lightCullingWriteLayouts.data();
+        mLightCullingWriteDescriptorSets.resize(MAX_FRAMES_IN_FLIGHT);
+        if(vkAllocateDescriptorSets(logicalDevice, &allocInfo, mLightCullingWriteDescriptorSets.data()) != VK_SUCCESS) {
+            throw std::runtime_error("failed to allocate light culling write descriptor sets!");
+        }
+
+        for (int i = 0; i < MAX_FRAMES_IN_FLIGHT; i++) {
+            assert(mDepthPrepassMapSampler != VK_NULL_HANDLE);
+            assert(mDepthPrepassImageViews[i] != VK_NULL_HANDLE);
+            VkDescriptorImageInfo lightCullingImageInfo{};
+            lightCullingImageInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            lightCullingImageInfo.imageView = mDepthPrepassImageViews[i];
+            lightCullingImageInfo.sampler = mDepthPrepassMapSampler;
+            VkDescriptorBufferInfo lightCullingCameraBufferInfo{};
+            lightCullingCameraBufferInfo.buffer = mLightCullingUniformBuffers[i];
+            lightCullingCameraBufferInfo.offset = 0;
+            lightCullingCameraBufferInfo.range = sizeof(LightCullingCameraUniformData);
+            VkDescriptorBufferInfo lightCullingPointLightBufferInfo{};
+            lightCullingPointLightBufferInfo.buffer = mLightCullingPointLightStorageBuffers[i];
+            lightCullingPointLightBufferInfo.offset = 0;
+            lightCullingPointLightBufferInfo.range = sizeof(LightCullingPointLightsArray);
+            VkDescriptorBufferInfo lightCullingTileLightBufferInfo{};
+            lightCullingTileLightBufferInfo.buffer = mLightCullingTileLightStorageBuffers[i];
+            lightCullingTileLightBufferInfo.offset = 0;
+            lightCullingTileLightBufferInfo.range = sizeof(uint32_t) * mTileLightArraySize;
+
+            std::array<VkWriteDescriptorSet, 4> lightCullingDescriptorWrites{};
+            lightCullingDescriptorWrites[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            lightCullingDescriptorWrites[0].dstSet = mLightCullingReadDescriptorSets[i];
+            lightCullingDescriptorWrites[0].dstBinding = 0;
+            lightCullingDescriptorWrites[0].dstArrayElement = 0;
+            lightCullingDescriptorWrites[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            lightCullingDescriptorWrites[0].descriptorCount = 1;
+            lightCullingDescriptorWrites[0].pImageInfo = &lightCullingImageInfo;
+            lightCullingDescriptorWrites[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            lightCullingDescriptorWrites[1].dstSet = mLightCullingReadDescriptorSets[i];
+            lightCullingDescriptorWrites[1].dstBinding = 1;
+            lightCullingDescriptorWrites[1].dstArrayElement = 0;
+            lightCullingDescriptorWrites[1].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+            lightCullingDescriptorWrites[1].descriptorCount = 1;
+            lightCullingDescriptorWrites[1].pBufferInfo = &lightCullingCameraBufferInfo;
+            lightCullingDescriptorWrites[2].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            lightCullingDescriptorWrites[2].dstSet = mLightCullingReadDescriptorSets[i];
+            lightCullingDescriptorWrites[2].dstBinding = 2;
+            lightCullingDescriptorWrites[2].dstArrayElement = 0;
+            lightCullingDescriptorWrites[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            lightCullingDescriptorWrites[2].descriptorCount = 1;
+            lightCullingDescriptorWrites[2].pBufferInfo = &lightCullingPointLightBufferInfo;
+            lightCullingDescriptorWrites[3].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            lightCullingDescriptorWrites[3].dstSet = mLightCullingWriteDescriptorSets[i];
+            lightCullingDescriptorWrites[3].dstBinding = 0;
+            lightCullingDescriptorWrites[3].dstArrayElement = 0;
+            lightCullingDescriptorWrites[3].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            lightCullingDescriptorWrites[3].descriptorCount = 1;
+            lightCullingDescriptorWrites[3].pBufferInfo = &lightCullingTileLightBufferInfo;
+            vkUpdateDescriptorSets(logicalDevice, static_cast<uint32_t>(lightCullingDescriptorWrites.size()),
+                lightCullingDescriptorWrites.data(), 0, nullptr);
+        }
+    }
+
     void createCommandBuffer(const VkCommandPool& commandPool, const VkDevice& logicalDevice)
     {
         VkCommandBufferAllocateInfo allocInfo{};
@@ -906,6 +1134,31 @@ private:
         }
     }
 
+    void createDepthPrepassMapSampler(const VkPhysicalDevice& physicalDevice, const VkDevice& logicalDevice) {
+        VkSamplerCreateInfo samplerInfo{};
+        samplerInfo.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+        samplerInfo.magFilter = VK_FILTER_LINEAR;
+        samplerInfo.minFilter = VK_FILTER_LINEAR;
+        samplerInfo.addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+        samplerInfo.addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+        samplerInfo.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+        samplerInfo.anisotropyEnable = VK_TRUE;
+        VkPhysicalDeviceProperties properties{};
+        vkGetPhysicalDeviceProperties(physicalDevice, &properties);
+        samplerInfo.maxAnisotropy = properties.limits.maxSamplerAnisotropy;
+        samplerInfo.borderColor = VK_BORDER_COLOR_INT_OPAQUE_BLACK;
+        samplerInfo.unnormalizedCoordinates = VK_FALSE;
+        samplerInfo.compareEnable = VK_FALSE;
+        samplerInfo.compareOp = VK_COMPARE_OP_ALWAYS;
+        samplerInfo.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+        samplerInfo.mipLodBias = 0.0f;
+        samplerInfo.minLod = 0.0F;
+        samplerInfo.maxLod = VK_LOD_CLAMP_NONE;
+        if (vkCreateSampler(logicalDevice, &samplerInfo, nullptr, &mDepthPrepassMapSampler) != VK_SUCCESS) {
+            throw std::runtime_error("failed to create texture sampler!");
+        }
+    }
+
     void createCamera() {
         mCamera = new Camera(mSwapChainExtent.width, mSwapChainExtent.height);
     }
@@ -952,10 +1205,10 @@ private:
 
     void createShadowMapDepthResources(VkPhysicalDevice physicalDevice, VkDevice logicalDevice) {
         VkFormat depthFormat = findDepthFormat(physicalDevice);
-        mShadowMapImages.resize(mSwapChainImageViews.size());
-        mShadowMapImageViews.resize(mSwapChainImageViews.size());
-        mShadowMapImageMemory.resize(mSwapChainImageViews.size());
-        for (size_t i = 0; i < mSwapChainImageViews.size(); ++i)
+        mShadowMapImages.resize(MAX_FRAMES_IN_FLIGHT);
+        mShadowMapImageViews.resize(MAX_FRAMES_IN_FLIGHT);
+        mShadowMapImageMemory.resize(MAX_FRAMES_IN_FLIGHT);
+        for (size_t i = 0; i < MAX_FRAMES_IN_FLIGHT; ++i)
         {
             createImage(mVulkanInstance, logicalDevice, mSwapChainExtent.width, mSwapChainExtent.height, 1, VK_SAMPLE_COUNT_1_BIT, depthFormat,
                 VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT|VK_IMAGE_USAGE_SAMPLED_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, mShadowMapImages[i],mShadowMapImageMemory[i]);
@@ -966,10 +1219,10 @@ private:
 
     void createDepthPrepassDepthResources(VkPhysicalDevice physicalDevice, VkDevice logicalDevice) {
         VkFormat depthFormat = findDepthFormat(physicalDevice);
-        mDepthPrepassImages.resize(mSwapChainImageViews.size());
-        mDepthPrepassImageViews.resize(mSwapChainImageViews.size());
-        mDepthPrepassImageMemory.resize(mSwapChainImageViews.size());
-        for (size_t i = 0; i < mSwapChainImageViews.size(); ++i)
+        mDepthPrepassImages.resize(MAX_FRAMES_IN_FLIGHT);
+        mDepthPrepassImageViews.resize(MAX_FRAMES_IN_FLIGHT);
+        mDepthPrepassImageMemory.resize(MAX_FRAMES_IN_FLIGHT);
+        for (size_t i = 0; i < MAX_FRAMES_IN_FLIGHT; ++i)
         {
             createImage(mVulkanInstance, logicalDevice, mSwapChainExtent.width, mSwapChainExtent.height, 1, VK_SAMPLE_COUNT_1_BIT, depthFormat,
                 VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT|VK_IMAGE_USAGE_SAMPLED_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, mDepthPrepassImages[i],mDepthPrepassImageMemory[i]);
@@ -991,6 +1244,7 @@ private:
         createCamera();
         createUniformBuffers(mVulkanInstance.getLogicalDevice());
         createShadowMapSampler(mVulkanInstance.getPhysicalDevice(), mVulkanInstance.getLogicalDevice());
+        createDepthPrepassMapSampler(mVulkanInstance.getPhysicalDevice(), mVulkanInstance.getLogicalDevice());
         createDescriptorPool(mVulkanInstance.getLogicalDevice());
         loadObjects();
         loadLights();
@@ -1002,10 +1256,14 @@ private:
         createDirectionalLightDescriptorSets(mVulkanInstance.getLogicalDevice());
         createPointLightsDescriptorSetLayout(mVulkanInstance.getLogicalDevice());
         createPointLightsDescriptorSets(mVulkanInstance.getLogicalDevice());
+        createForwardPlusLightCullDescriptorSetLayout(mVulkanInstance.getLogicalDevice());
+        createForwardPlusLightCullDescriptorSets(mVulkanInstance.getLogicalDevice());
         createShadowMapShaderObjects(mVulkanInstance.getLogicalDevice());
         createShadowMapGraphicsPipelineLayout(mVulkanInstance.getLogicalDevice());
         createDepthPrepassShaderObjects(mVulkanInstance.getLogicalDevice());
         createDepthPrepassGraphicsPipelineLayout(mVulkanInstance.getLogicalDevice());
+        createLightCullingShaderObjects(mVulkanInstance.getLogicalDevice());
+        createLightCullingComputePipelineLayout(mVulkanInstance.getLogicalDevice());
         createCommandBuffer(mVulkanInstance.getCommandPool(), mVulkanInstance.getLogicalDevice());
         createSyncObjects(mVulkanInstance.getLogicalDevice());
     }
@@ -1026,7 +1284,7 @@ private:
         init_info.Instance = mVulkanInstance.getInstance();
         init_info.PhysicalDevice = mVulkanInstance.getPhysicalDevice();
         init_info.Device = mVulkanInstance.getLogicalDevice();
-        init_info.QueueFamily = mVulkanInstance.findQueueFamilies(mVulkanInstance.getPhysicalDevice()).graphicsFamily.value();
+        init_info.QueueFamily = mVulkanInstance.findQueueFamilies(mVulkanInstance.getPhysicalDevice()).graphicsComputeFamily.value();
         init_info.Queue = mVulkanInstance.getGraphicsQueue();
         init_info.DescriptorPool = VK_NULL_HANDLE;
         init_info.DescriptorPoolSize = IMGUI_IMPL_VULKAN_MINIMUM_IMAGE_SAMPLER_POOL_SIZE;
@@ -1083,9 +1341,17 @@ private:
 
         memcpy(mDirectionalLightUniformBuffersMapped[currentImage], mDirectionalLight, sizeof(DirectionalLight));
         memcpy(mPointLightUniformBuffersMapped[currentImage], mPointLights, sizeof(PointLightData) * POINT_LIGHT_COUNT);
+        memcpy(mLightCullingPointLightStorageBuffersMapped[currentImage], mPointLights, sizeof(PointLightData) * POINT_LIGHT_COUNT);
+
+        LightCullingUniformBufferObject lightCullingUBO{};
+        lightCullingUBO.view = ubo.view;
+        lightCullingUBO.proj = ubo.proj;
+        lightCullingUBO.projview = ubo.view * ubo.proj;
+        lightCullingUBO.inverseProj = glm::inverse(ubo.proj);
+        memcpy(mLightCullingUniformBuffersMapped[currentImage], &lightCullingUBO, sizeof(lightCullingUBO));
     }
 
-    void recordCommandBuffer(VkPhysicalDevice physicalDevice, VkCommandBuffer commandBuffer, uint32_t imageIndex, uint32_t currentFrameIndex)
+    void recordCommandBuffer(VkPhysicalDevice physicalDevice, VkCommandBuffer commandBuffer, uint32_t swapChainImageIndex, uint32_t currentFrameIndex)
     {
         VkDeviceSize offsets[] = {0};
 
@@ -1117,7 +1383,7 @@ private:
         const Frustum cameraFrustum = mCamera->getFrustum();
 
         // Shadowmap pass
-        transitionImageLayout(mVulkanInstance, commandBuffer, mShadowMapImages[imageIndex], depthFormat, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, 1);
+        transitionImageLayout(mVulkanInstance, commandBuffer, mShadowMapImages[currentFrameIndex], depthFormat, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, 1);
         VkRenderingInfo shadowMapRenderInfo{};
         shadowMapRenderInfo.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
         VkRect2D renderArea{};
@@ -1128,7 +1394,7 @@ private:
         shadowMapRenderInfo.colorAttachmentCount = 0;
         VkRenderingAttachmentInfo shadowMapDepthAttachmentInfo{};
         shadowMapDepthAttachmentInfo.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
-        shadowMapDepthAttachmentInfo.imageView = mShadowMapImageViews[imageIndex];
+        shadowMapDepthAttachmentInfo.imageView = mShadowMapImageViews[currentFrameIndex];
         shadowMapDepthAttachmentInfo.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
         shadowMapDepthAttachmentInfo.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
         shadowMapDepthAttachmentInfo.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
@@ -1165,10 +1431,10 @@ private:
             m3DModel->draw(commandBuffer, mShadowMapPipelineLayout, currentFrameIndex, nullptr, true);
         }
         vkCmdEndRendering(commandBuffer);
-        transitionImageLayout(mVulkanInstance, commandBuffer, mShadowMapImages[imageIndex], depthFormat, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 1);
+        transitionImageLayout(mVulkanInstance, commandBuffer, mShadowMapImages[currentFrameIndex], depthFormat, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 1);
 
         // depth prepass
-        transitionImageLayout(mVulkanInstance, commandBuffer, mDepthPrepassImages[imageIndex], depthFormat, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, 1);
+        transitionImageLayout(mVulkanInstance, commandBuffer, mDepthPrepassImages[currentFrameIndex], depthFormat, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, 1);
         VkRenderingInfo depthPrepassRenderInfo{};
         depthPrepassRenderInfo.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
         depthPrepassRenderInfo.renderArea = renderArea;
@@ -1176,7 +1442,7 @@ private:
         depthPrepassRenderInfo.colorAttachmentCount = 0;
         VkRenderingAttachmentInfo depthPrepassDepthAttachmentInfo{};
         depthPrepassDepthAttachmentInfo.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
-        depthPrepassDepthAttachmentInfo.imageView = mDepthPrepassImageViews[imageIndex];
+        depthPrepassDepthAttachmentInfo.imageView = mDepthPrepassImageViews[currentFrameIndex];
         depthPrepassDepthAttachmentInfo.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
         depthPrepassDepthAttachmentInfo.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
         depthPrepassDepthAttachmentInfo.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
@@ -1212,10 +1478,29 @@ private:
             m3DModel->draw(commandBuffer, mDepthPrepassPipelineLayout, currentFrameIndex, &cameraFrustum, true);
         }
         vkCmdEndRendering(commandBuffer);
-        transitionImageLayout(mVulkanInstance, commandBuffer, mDepthPrepassImages[imageIndex], depthFormat, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 1);
+        transitionImageLayout(mVulkanInstance, commandBuffer, mDepthPrepassImages[currentFrameIndex], depthFormat, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 1);
+
+        // light culling compute pass
+        VkShaderStageFlagBits computeStage = VK_SHADER_STAGE_COMPUTE_BIT;
+        vkCmdBindShadersEXT(commandBuffer, 1, &computeStage, &mLightCullingShaderObject);
+        vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, mLightCullingPipelineLayout, 0, 1, &mLightCullingReadDescriptorSets[currentFrameIndex], 0, nullptr);
+        vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, mLightCullingPipelineLayout, 1, 1, &mLightCullingWriteDescriptorSets[currentFrameIndex], 0, nullptr);
+        glm::ivec2 viewportSize(mSwapChainExtent.width, mSwapChainExtent.height);
+        vkCmdPushConstants(commandBuffer, mLightCullingPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(viewportSize), &viewportSize);
+        vkCmdDispatch(commandBuffer, mTileSizeX, mTileSizeY, 1);
+        VkBufferMemoryBarrier tileBarrier{};
+        tileBarrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+        tileBarrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        tileBarrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        tileBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        tileBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        tileBarrier.buffer = mLightCullingTileLightStorageBuffers[currentFrameIndex];
+        tileBarrier.offset = 0;
+        tileBarrier.size = VK_WHOLE_SIZE;
+        vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 1, &tileBarrier, 0, nullptr);
 
         // color pass
-        transitionImageLayout(mVulkanInstance, commandBuffer, mSwapChainImages[imageIndex], mSwapChainImageFormat, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, 1);
+        transitionImageLayout(mVulkanInstance, commandBuffer, mSwapChainImages[swapChainImageIndex], mSwapChainImageFormat, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, 1);
         VkRenderingInfo lambertRenderInfo{};
         lambertRenderInfo.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
         lambertRenderInfo.renderArea = renderArea;
@@ -1226,7 +1511,7 @@ private:
         colorAttachmentInfo.imageView = mColorImageView;
         colorAttachmentInfo.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
         colorAttachmentInfo.resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT;
-        colorAttachmentInfo.resolveImageView = mSwapChainImageViews[imageIndex];
+        colorAttachmentInfo.resolveImageView = mSwapChainImageViews[swapChainImageIndex];
         colorAttachmentInfo.resolveImageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
         colorAttachmentInfo.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
         colorAttachmentInfo.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
@@ -1281,7 +1566,7 @@ private:
         // which would mismatch the MSAA (8-sample) attachments above.
         VkRenderingAttachmentInfo imguiColorAttachment{};
         imguiColorAttachment.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
-        imguiColorAttachment.imageView = mSwapChainImageViews[imageIndex];
+        imguiColorAttachment.imageView = mSwapChainImageViews[swapChainImageIndex];
         imguiColorAttachment.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
         imguiColorAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
         imguiColorAttachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
@@ -1298,7 +1583,7 @@ private:
         ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), commandBuffer);
         vkCmdEndRendering(commandBuffer);
 
-        transitionImageLayout(mVulkanInstance, commandBuffer, mSwapChainImages[imageIndex], mSwapChainImageFormat, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, 1);
+        transitionImageLayout(mVulkanInstance, commandBuffer, mSwapChainImages[swapChainImageIndex], mSwapChainImageFormat, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, 1);
 
         if (vkEndCommandBuffer(commandBuffer) != VK_SUCCESS)
         {
@@ -1313,8 +1598,8 @@ private:
         VkSurfaceKHR surface = mVulkanInstance.getSurface();
         vkWaitForFences(logicalDevice, 1, &mInFlightFences[mCurrentFrame], VK_TRUE, UINT64_MAX);
 
-        uint32_t imageIndex;
-        VkResult result = vkAcquireNextImageKHR(logicalDevice, mSwapChain, UINT64_MAX, mImageAvailableSemaphores[mCurrentFrame], VK_NULL_HANDLE, &imageIndex);
+        uint32_t swapChainImageIndex;
+        VkResult result = vkAcquireNextImageKHR(logicalDevice, mSwapChain, UINT64_MAX, mImageAvailableSemaphores[mCurrentFrame], VK_NULL_HANDLE, &swapChainImageIndex);
         if (result == VK_ERROR_OUT_OF_DATE_KHR) {
             recreateSwapChain(physicalDevice, logicalDevice, surface);
             return;
@@ -1396,7 +1681,7 @@ private:
         //ImGui::ShowDemoWindow();
         ImGui::Render();
 
-        recordCommandBuffer(mVulkanInstance.getPhysicalDevice(), mCommandBuffers[mCurrentFrame], imageIndex, mCurrentFrame);
+        recordCommandBuffer(mVulkanInstance.getPhysicalDevice(), mCommandBuffers[mCurrentFrame], swapChainImageIndex, mCurrentFrame);
 
         VkSubmitInfo submitInfo{};
         submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
@@ -1497,6 +1782,15 @@ private:
         }
     }
 
+    void cleanupTileLightBuffers(VkDevice logicalDevice)
+    {
+        for (size_t i = 0; i < MAX_FRAMES_IN_FLIGHT; ++i)
+        {
+            vkDestroyBuffer(logicalDevice, mLightCullingTileLightStorageBuffers[i], nullptr);
+            vkFreeMemory(logicalDevice, mLightCullingTileLightStorageBuffersMemory[i], nullptr);
+        }
+    }
+
     void processInput() {
         if (glfwGetKey(mWindow, GLFW_KEY_W) == GLFW_PRESS) {
             mCamera->translate(CameraMovement::FORWARD, 0.01f);
@@ -1541,6 +1835,7 @@ private:
         cleanupShadowMap(logicalDevice);
         cleanupDepthPrepass(logicalDevice);
         vkDestroySampler(logicalDevice, mShadowMapSampler, nullptr);
+        vkDestroySampler(logicalDevice, mDepthPrepassMapSampler, nullptr);
         if (m3DModel->isInitialized()) {
             m3DModel->clearResource();
         }
@@ -1552,6 +1847,7 @@ private:
         for (VkShaderEXT& depthPrepassShaderObject : mDepthPrepassShaderObjects) {
             vkDestroyShaderEXT(logicalDevice, depthPrepassShaderObject, nullptr);
         }
+        vkDestroyShaderEXT(logicalDevice, mLightCullingShaderObject, nullptr);
         if (!mCurrentModelPath.empty()) {
             for (VkShaderEXT& lambertShaderObject : mLambertShaderObjects) {
                 vkDestroyShaderEXT(logicalDevice, lambertShaderObject, nullptr);
@@ -1568,15 +1864,23 @@ private:
             vkFreeMemory(logicalDevice, mDirectionalLightUniformBuffersMemory[i], nullptr);
             vkDestroyBuffer(logicalDevice, mPointLightUniformBuffers[i], nullptr);
             vkFreeMemory(logicalDevice, mPointLightUniformBuffersMemory[i], nullptr);
+            vkDestroyBuffer(logicalDevice, mLightCullingUniformBuffers[i], nullptr);
+            vkFreeMemory(logicalDevice, mLightCullingUniformBuffersMemory[i], nullptr);
+            vkDestroyBuffer(logicalDevice, mLightCullingPointLightStorageBuffers[i], nullptr);
+            vkFreeMemory(logicalDevice, mLightCullingPointLightStorageBuffersMemory[i], nullptr);
         }
+        cleanupTileLightBuffers(logicalDevice);
 
         vkDestroyDescriptorPool(logicalDevice, mDescriptorPool, nullptr);
         vkDestroyDescriptorSetLayout(logicalDevice, mShadowMapDescriptorSetLayout, nullptr);
         vkDestroyDescriptorSetLayout(logicalDevice, mDirectionalLightDescriptorSetLayout, nullptr);
         vkDestroyDescriptorSetLayout(logicalDevice, mPointLightDescriptorSetLayout, nullptr);
         vkDestroyDescriptorSetLayout(logicalDevice, mDepthPrepassDescriptorSetLayout, nullptr);
+        vkDestroyDescriptorSetLayout(logicalDevice, mLightCullingReadDescriptorSetLayout, nullptr);
+        vkDestroyDescriptorSetLayout(logicalDevice, mLightCullingWriteDescriptorSetLayout, nullptr);
         vkDestroyPipelineLayout(logicalDevice, mShadowMapPipelineLayout, nullptr);
         vkDestroyPipelineLayout(logicalDevice, mDepthPrepassPipelineLayout, nullptr);
+        vkDestroyPipelineLayout(logicalDevice, mLightCullingPipelineLayout, nullptr);
 
         for (int i = 0; i < MAX_FRAMES_IN_FLIGHT; ++i)
         {
@@ -1603,16 +1907,21 @@ private:
     std::vector<VkImageView> mDepthPrepassImageViews;
     std::vector<VkDeviceMemory> mDepthPrepassImageMemory;
     VkSampler mShadowMapSampler;
+    VkSampler mDepthPrepassMapSampler;
     VkFormat mSwapChainImageFormat;
     VkExtent2D mSwapChainExtent;
     VkDescriptorSetLayout mShadowMapDescriptorSetLayout;
     VkDescriptorSetLayout mDepthPrepassDescriptorSetLayout;
     VkDescriptorSetLayout mDirectionalLightDescriptorSetLayout;
     VkDescriptorSetLayout mPointLightDescriptorSetLayout;
+    VkDescriptorSetLayout mLightCullingReadDescriptorSetLayout;
+    VkDescriptorSetLayout mLightCullingWriteDescriptorSetLayout;
     VkPipelineLayout mShadowMapPipelineLayout;
+    VkPipelineLayout mLightCullingPipelineLayout;
     std::array<VkShaderEXT, 2> mShadowMapShaderObjects;
     std::array<VkShaderEXT, 2> mLambertShaderObjects;
     std::array<VkShaderEXT, 2> mDepthPrepassShaderObjects;
+    VkShaderEXT mLightCullingShaderObject;
     VkPipelineLayout mLambertPipelineLayout;
     VkPipelineLayout mDepthPrepassPipelineLayout;
     std::vector<VkCommandBuffer> mCommandBuffers;
@@ -1640,11 +1949,22 @@ private:
     std::vector<VkBuffer> mPointLightUniformBuffers;
     std::vector<VkDeviceMemory> mPointLightUniformBuffersMemory;
     std::vector<void*> mPointLightUniformBuffersMapped;
+    std::vector<VkBuffer> mLightCullingUniformBuffers;
+    std::vector<VkDeviceMemory> mLightCullingUniformBuffersMemory;
+    std::vector<void*> mLightCullingUniformBuffersMapped;
+    std::vector<VkBuffer> mLightCullingPointLightStorageBuffers;
+    std::vector<VkDeviceMemory> mLightCullingPointLightStorageBuffersMemory;
+    std::vector<void*> mLightCullingPointLightStorageBuffersMapped;
+    std::vector<VkBuffer> mLightCullingTileLightStorageBuffers;
+    std::vector<VkDeviceMemory> mLightCullingTileLightStorageBuffersMemory;
+
     VkDescriptorPool mDescriptorPool;
     std::vector<VkDescriptorSet> mShadowMapDescriptorSets;
     std::vector<VkDescriptorSet> mDepthPrepassDescriptorSets;
     std::vector<VkDescriptorSet> mDirectionalLightDescriptorSets;
     std::vector<VkDescriptorSet> mPointLightDescriptorSets;
+    std::vector<VkDescriptorSet> mLightCullingReadDescriptorSets;
+    std::vector<VkDescriptorSet> mLightCullingWriteDescriptorSets;
     Camera* mCamera;
     float mCameraYaw = 0.0f;
     float mCameraYawPrev = 0.0f;
@@ -1658,6 +1978,11 @@ private:
     std::string mCurrentModelPath;
     DirectionalLight* mDirectionalLight;
     PointLightData mPointLights[POINT_LIGHT_COUNT];
+    uint32_t mNumTiles;
+    uint32_t mTileLightArraySize;
+    uint32_t mTileSizeX;
+    uint32_t mTileSizeY;
+
 
     // FPS tracking
     std::chrono::steady_clock::time_point mLastFrameTime = std::chrono::steady_clock::now();

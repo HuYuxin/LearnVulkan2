@@ -38,4 +38,11 @@ private:
     float mFar;
 };
 
+struct LightCullingCameraUniformData {
+    glm::mat4 view;
+    glm::mat4 proj;
+    glm::mat4 projview;
+    glm::mat4 inverse_proj;
+};
+
 #endif

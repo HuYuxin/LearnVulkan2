@@ -32,7 +32,7 @@ layout(set = 3, binding = 0) uniform DirLightUBO {
 
 #define MAX_POINT_LIGHTS 1024
 
-struct PointLightData {
+struct PointLight {
     vec3 position;
     float constant;
     vec3 diffuse;
@@ -46,7 +46,7 @@ struct PointLightData {
 };
 
 layout(set = 4, binding = 0) uniform PointLightUBO {
-    PointLightData lights[MAX_POINT_LIGHTS];
+    PointLight lights[MAX_POINT_LIGHTS];
 } pointLights;
 
 float calculateShadowFactor(vec4 fragmentPositionLightSpace) {
